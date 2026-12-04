@@ -139,30 +139,72 @@ usfc_fetch_to() {
     mv "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
 }
 
+# usfc_now_ms → REPLY_MS: текущее время в миллисекундах. EPOCHREALTIME есть
+# с bash 5; на bash 4 — date +%s%N, а если и он не умеет (BSD) — целые секунды
+REPLY_MS=0
+usfc_now_ms() {
+    local s
+    if [ -n "${EPOCHREALTIME:-}" ]; then
+        s="${EPOCHREALTIME/[.,]/}"   # микросекунды; разделитель зависит от локали
+        REPLY_MS=$(( 10#${s} / 1000 )); return 0
+    fi
+    s="$(date +%s%N 2>/dev/null)"
+    case "$s" in
+        ''|*[!0-9]*) REPLY_MS=$(( SECONDS * 1000 )) ;;
+        *) REPLY_MS=$(( 10#${s} / 1000000 )) ;;
+    esac
+}
+
 # usfc_fetch_many <каталог> <url-хвост>... — скачать все файлы разом.
 # По одному curl на файл — это TLS-рукопожатие на каждый: 47 модулей шли
 # ~25 с. Один curl --parallel тянет их за секунду. Что не пришло этим
 # заходом (нет --parallel в curl, сбой на отдельном файле), докачивается
 # по одному через usfc_fetch_to. В REPLY_FETCH_FAILED — первый файл,
-# который не удалось получить и проверить
+# который не удалось получить и проверить.
+# На терминале строка прогресса перезаписывается по мере завершения файлов;
+# без терминала (cloud-init, труба) \r не печатается вовсе. После успеха
+# USFC_FETCH_BYTES и USFC_FETCH_MS — для usfc_fetch_summary
 REPLY_FETCH_FAILED=""
+USFC_FETCH_BYTES=0
+USFC_FETCH_MS=0
 usfc_fetch_many() {
-    local dir="$1" rel args=()
+    local dir="$1" rel args=() total
     shift
+    total=$#
     REPLY_FETCH_FAILED=""
+    USFC_FETCH_BYTES=0; USFC_FETCH_MS=0
     for rel in "$@"; do
         mkdir -p "$(dirname "${dir}/${rel}")" || { REPLY_FETCH_FAILED="$rel"; return 1; }
         args+=("${REPO_RAW_BASE}/${rel}" -o "${dir}/${rel}.part")
     done
     # Общий код возврата не годится — судим по каждому файлу: curl печатает
-    # код завершения на каждую передачу, принимаем только с кодом 0. Обрыв
-    # ровно на границе команд bash -n не заметил бы
-    local done_ok
-    done_ok="$(curl -fsSL --parallel --parallel-max 8 --remove-on-error \
+    # «код размер путь» на каждую передачу в stderr (%{stderr}: stdout через
+    # трубу буферизуется до конца, а stderr — построчно, по мере готовности),
+    # принимаем только с кодом 0. Обрыв ровно на границе команд bash -n не
+    # заметил бы. Прочие строки stderr (ошибки -S, предупреждения retry) для
+    # прогресса игнорируются
+    local done_ok="" line code size fname shown n=0 bytes=0 unit tty=false t0
+    local re='^([0-9]+) ([0-9]+) (.+\.part)$'
+    [ -t 1 ] && tty=true
+    t "КБ" "KB"; unit="$REPLY_T"
+    usfc_now_ms; t0=$REPLY_MS
+    while IFS= read -r line; do
+        [[ $line =~ $re ]] || continue
+        code="${BASH_REMATCH[1]}"; size="${BASH_REMATCH[2]}"; fname="${BASH_REMATCH[3]}"
+        n=$(( n + 1 ))
+        done_ok+="${code} ${fname}"$'\n'
+        [ "$code" = 0 ] && bytes=$(( bytes + size ))
+        if $tty; then
+            shown="${fname#"${dir}"/}"; shown="${shown%.part}"; shown="${shown#lib/}"
+            printf '\r\033[K  %b↓%b [%d/%d] %s  %d %s' "$DIM" "$NC" "$n" "$total" "$shown" \
+                "$(( (size + 512) / 1024 ))" "$unit"
+        fi
+    done < <(curl -fsSL --parallel --parallel-max 8 --remove-on-error \
         --retry 3 --retry-delay 2 --max-time 30 \
-        -w '%{exitcode} %{filename_effective}\n' "${args[@]}" 2>/dev/null)"
+        -w '%{stderr}%{exitcode} %{size_download} %{filename_effective}\n' "${args[@]}" 2>&1 >/dev/null)
+    $tty && [ "$n" -gt 0 ] && printf '\r\033[K'
     for rel in "$@"; do
-        case $'\n'"${done_ok}"$'\n' in
+        case $'\n'"${done_ok}" in
             *$'\n'"0 ${dir}/${rel}.part"$'\n'*) ;;
             *) rm -f "${dir}/${rel}.part" ;;
         esac
@@ -177,6 +219,123 @@ usfc_fetch_many() {
         rm -f "${dir}/${rel}.part"
         usfc_fetch_to "$rel" "${dir}/${rel}" || { REPLY_FETCH_FAILED="$rel"; return 1; }
     done
+    usfc_now_ms
+    USFC_FETCH_BYTES=$bytes
+    USFC_FETCH_MS=$(( REPLY_MS - t0 ))
+    return 0
+}
+
+# usfc_wrap_dim <префикс> <имя>... — имена через пробел, тусклым цветом,
+# с переносом по ширине терминала; продолжение выровнено под первое имя
+usfc_wrap_dim() {
+    local prefix="$1" indent name line w
+    shift
+    w="${COLUMNS:-}"
+    case "$w" in ''|*[!0-9]*) w="$(tput cols 2>/dev/null)" ;; esac
+    case "$w" in ''|*[!0-9]*) w=80 ;; esac
+    [ "$w" -lt 40 ] && w=40
+    indent="${prefix//?/ }"
+    line="$prefix"
+    for name in "$@"; do
+        if [ "${#line}" -eq "${#prefix}" ]; then
+            line+="$name"
+        elif [ $(( ${#line} + 1 + ${#name} )) -gt "$w" ]; then
+            printf '%b%s%b\n' "$DIM" "$line" "$NC"
+            line="${indent}${name}"
+        else
+            line+=" ${name}"
+        fi
+    done
+    [ "${#line}" -gt "${#prefix}" ] && printf '%b%s%b\n' "$DIM" "$line" "$NC"
+    return 0
+}
+
+# usfc_fetch_summary <url-хвост>... — итог после успешного usfc_fetch_many:
+# «✓ 47 модулей · 412 КБ · 1,3 с» и под ним имена в двух группах
+usfc_fetch_summary() {
+    local total=$# rel name kb tenth word unit secs lbl_core lbl_items pad
+    local fs_core=() fs_items=()
+    kb=$(( (USFC_FETCH_BYTES + 512) / 1024 ))
+    tenth=$(( USFC_FETCH_MS / 1000 )).$(( USFC_FETCH_MS % 1000 / 100 ))
+    # склонение (ru): 1 модуль, 2–4 модуля, остальное — модулей
+    case "$(( total % 100 ))" in
+        11|12|13|14) t "модулей" "modules" ;;
+        *) case "$(( total % 10 ))" in
+               1) t "модуль" "module" ;;
+               2|3|4) t "модуля" "modules" ;;
+               *) t "модулей" "modules" ;;
+           esac ;;
+    esac
+    word="$REPLY_T"
+    if [ "$USFC_LANG" = en ]; then
+        [ "$total" -eq 1 ] && word="module" || word="modules"
+    else
+        tenth="${tenth/./,}"
+    fi
+    t "КБ" "KB"; unit="$REPLY_T"
+    t "с" "s"; secs="$REPLY_T"
+    printf '  %b✓%b %d %s · %d %s · %s %s\n' "$GREEN" "$NC" "$total" "$word" "$kb" "$unit" "$tenth" "$secs"
+    for rel in "$@"; do
+        name="${rel#lib/}"; name="${name%.sh}"
+        case "$name" in
+            items/*) fs_items+=("${name#items/}") ;;
+            *) fs_core+=("$name") ;;
+        esac
+    done
+    t "ядро:" "core:"; lbl_core="$REPLY_T"
+    t "пункты:" "items:"; lbl_items="$REPLY_T"
+    # метки выравниваем по длинной
+    pad=""
+    while [ $(( ${#lbl_core} + ${#pad} )) -lt "${#lbl_items}" ]; do pad+=" "; done
+    lbl_core+="$pad"
+    pad=""
+    while [ $(( ${#lbl_items} + ${#pad} )) -lt "${#lbl_core}" ]; do pad+=" "; done
+    lbl_items+="$pad"
+    [ "${#fs_core[@]}" -gt 0 ] && usfc_wrap_dim "    ${lbl_core} " "${fs_core[@]}"
+    [ "${#fs_items[@]}" -gt 0 ] && usfc_wrap_dim "    ${lbl_items} " "${fs_items[@]}"
+    return 0
+}
+
+# usfc_stage_diff <stage> — что поменялось против живой установки. Новый
+# список — REPLY_MANIFEST (скачанный), старый — живой MODULES
+usfc_stage_diff() {
+    local stage="$1" rel short total msg
+    local mf_new=("${REPLY_MANIFEST[@]}") mf_old=() mf_chg=() nl_new=$'\n' nl_old=$'\n'
+    local added=0 removed=0
+    if [ -f "${USFC_ROOT}/MODULES" ] && usfc_parse_manifest "${USFC_ROOT}/MODULES"; then
+        mf_old=("${REPLY_MANIFEST[@]}")
+    fi
+    REPLY_MANIFEST=("${mf_new[@]}")
+    total="${#mf_new[@]}"
+    for rel in ${mf_old[@]+"${mf_old[@]}"}; do nl_old+="${rel}"$'\n'; done
+    for rel in "${mf_new[@]}"; do
+        nl_new+="${rel}"$'\n'
+        short="${rel#lib/}"; short="${short%.sh}"; short="${short#items/}"
+        case "$nl_old" in
+            *$'\n'"${rel}"$'\n'*)
+                cmp -s "${stage}/${rel}" "${USFC_ROOT}/${rel}" || mf_chg+=("$short") ;;
+            *) added=$(( added + 1 )) ;;
+        esac
+    done
+    for rel in ${mf_old[@]+"${mf_old[@]}"}; do
+        case "$nl_new" in *$'\n'"${rel}"$'\n'*) ;; *) removed=$(( removed + 1 )) ;; esac
+    done
+    if [ "${#mf_chg[@]}" -eq 0 ] && [ "$added" -eq 0 ] && [ "$removed" -eq 0 ]; then
+        log_info_t "Модули не изменились" "Modules unchanged"
+        return 0
+    fi
+    t "изменено ${#mf_chg[@]} из ${total}" "changed ${#mf_chg[@]} of ${total}"
+    msg="$REPLY_T"
+    if [ "${#mf_chg[@]}" -gt 0 ]; then
+        if [ "${#mf_chg[@]}" -gt 12 ]; then
+            msg+=": ${mf_chg[*]:0:12} …"
+        else
+            msg+=": ${mf_chg[*]}"
+        fi
+    fi
+    if [ "$added" -gt 0 ]; then t "новых ${added}" "new ${added}"; msg+="; ${REPLY_T}"; fi
+    if [ "$removed" -gt 0 ]; then t "удалено ${removed}" "removed ${removed}"; msg+="; ${REPLY_T}"; fi
+    log_info "$msg"
 }
 
 # Читает список модулей из файла манифеста в массив REPLY_MANIFEST
@@ -300,12 +459,12 @@ install_update() {
     fi
 
     local total="${#REPLY_MANIFEST[@]}"
-    t "Скачиваю модули (${total} шт.)..." "Downloading modules (${total})..."
-    printf '  %s' "$REPLY_T"
     if usfc_fetch_many "$stage" "${REPLY_MANIFEST[@]}"; then
-        printf ' %b✓%b\n' "$GREEN" "$NC"
+        usfc_fetch_summary "${REPLY_MANIFEST[@]}"
+        usfc_stage_diff "$stage"
     else
-        printf ' %b✗%b\n' "$RED" "$NC"
+        t "Скачивание модулей (${total})" "Downloading modules (${total})"
+        printf '  %b✗%b %s\n' "$RED" "$NC" "$REPLY_T"
         log_error_t "Модуль ${REPLY_FETCH_FAILED} не скачался или не прошёл проверку синтаксиса" \
 "Module ${REPLY_FETCH_FAILED} failed to download or failed the syntax check"
         log_info_t "Ничего не меняю: установка ${VERSION} осталась как была" \
