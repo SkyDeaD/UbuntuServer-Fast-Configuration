@@ -18,7 +18,11 @@ swap-файл уже есть и его размер расходится с р�
 пункт предложит пересоздать. Разделы и LVM не трогаются.
 
 Плюс vm.swappiness=80 / vm.vfs_cache_pressure=50 и опционально earlyoom —
-защита от полного зависания сервера при нехватке памяти." \
+защита от полного зависания сервера при нехватке памяти.
+
+Повторный выбор настроенного пункта открывает экран «Память»: размер zram,
+алгоритм сжатия (из тех, что умеет ядро), размер swap-файла, swappiness
+с объяснением и готовыми вариантами, earlyoom и выключение zram." \
 "Three things about memory at once.
 
 zram is compressed memory used as swap: several times faster than a disk
@@ -30,7 +34,11 @@ Its size is min(RAM, free/4), clamped to 512-4096 MB: swap here backs zram up,
 so it follows memory, and dividing by four keeps it from eating a small disk.
 
 Plus vm.swappiness=80 / vm.vfs_cache_pressure=50, and optionally earlyoom —
-it kills the heaviest process before the machine freezes completely."
+it kills the heaviest process before the machine freezes completely.
+
+Picking the configured item again opens the Memory screen: zram size, the
+compression algorithm (from those the kernel supports), swap file size,
+swappiness with an explanation and presets, earlyoom, and turning zram off."
 
 
 usfc_item_rollback zram "sudo apt purge zram-tools earlyoom
@@ -336,6 +344,9 @@ zram_kernel_algos() {
 # брала вовсе — и молча сбрасывала выбранный когда-то zstd обратно в lz4
 REPLY_ZRAM_PCT=''
 REPLY_ZRAM_CONF_ALGO=''
+# Читатель берёт путь из переменной ради тестов; пишет zramswap_write_conf
+# по-прежнему в /etc/default/zramswap (его тесты подменяют cat)
+ZRAMSWAP_CONF="${ZRAMSWAP_CONF:-/etc/default/zramswap}"
 zram_read_conf() {
     REPLY_ZRAM_PCT=''; REPLY_ZRAM_CONF_ALGO=''
     local line insec=false
@@ -353,11 +364,11 @@ zram_read_conf() {
             if [[ "$line" =~ $re_size ]]; then REPLY_ZRAM_PCT="${BASH_REMATCH[1]}"
             elif [[ "$line" =~ $re_galgo ]]; then REPLY_ZRAM_CONF_ALGO="${BASH_REMATCH[1]}"; fi
         done < "$ZRAM_GENERATOR_CONF"
-    elif [ -f /etc/default/zramswap ]; then
+    elif [ -f "$ZRAMSWAP_CONF" ]; then
         while IFS= read -r line || [ -n "$line" ]; do
             if [[ "$line" =~ $re_pct ]]; then REPLY_ZRAM_PCT="${BASH_REMATCH[1]}"
             elif [[ "$line" =~ $re_algo ]]; then REPLY_ZRAM_CONF_ALGO="${BASH_REMATCH[1]}"; fi
-        done < /etc/default/zramswap
+        done < "$ZRAMSWAP_CONF"
     fi
     return 0
 }
@@ -1159,26 +1170,29 @@ mem_action_earlyoom() {
 }
 
 manage_zram() {
-    local choice
+    local choice acted=false
     while :; do
         read_swap_state
         echo ""
         t "Память" "Memory"; echo -e "  ${CYAN}${BOLD}${REPLY_T}${NC}"
         zram_mem_summary
         echo ""
-        log_info_t "1) размер zram   2) алгоритм сжатия   3) размер swap-файла" \
-"1) zram size   2) compression algorithm   3) swap file size"
+        local b="$BOLD" n="$NC"
+        t "размер zram" "zram size";               local o1="$REPLY_T"
+        t "алгоритм сжатия" "compression algorithm"; local o2="$REPLY_T"
+        t "размер swap-файла" "swap file size";     local o3="$REPLY_T"
+        t "выключить zram" "turn zram off";         local o6="$REPLY_T"
+        echo -e "  ${b}1${n}) ${o1}   ${b}2${n}) ${o2}   ${b}3${n}) ${o3}"
         if [ "$ZRAM_ACTIVE" = true ]; then
-            log_info_t "4) swappiness    5) earlyoom          6) выключить zram" \
-"4) swappiness  5) earlyoom              6) turn zram off"
+            echo -e "  ${b}4${n}) swappiness   ${b}5${n}) earlyoom   ${b}6${n}) ${o6}"
         else
-            log_info_t "4) swappiness    5) earlyoom" \
-"4) swappiness  5) earlyoom"
+            echo -e "  ${b}4${n}) swappiness   ${b}5${n}) earlyoom"
         fi
         ask_text_t "Действие (Enter — назад)" "Action (Enter — back)" ""
         choice="$REPLY_TEXT"
+        [[ "$choice" =~ ^[1-6]$ ]] && acted=true
         case "$choice" in
-            '') return 0 ;;
+            '') [ "$acted" = true ] || ITEM_BACK=true; return 0 ;;
             1) mem_action_zram_size ;;
             2) mem_action_zram_algo ;;
             3) mem_action_swapfile ;;

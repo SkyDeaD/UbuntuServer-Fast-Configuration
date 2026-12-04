@@ -93,6 +93,7 @@ docker LAZYDOCKER_BULK Y
 zram ZRAM_RECONF_BULK Y
 zram SWAP_BULK_MB 1024
 unattended REBOOT_TIME_BULK 04:00
+zram SWAPPINESS_BULK 30
 sshhardening SSH_PORT_NEW_BULK 2222
 ROWS
 reset_bulk_answers
@@ -100,8 +101,9 @@ reset_bulk_answers
 echo ""
 echo "меню: повторный выбор настроенного пункта"
 # process_item на применённом ⇄-пункте: у перенастраиваемого сначала
-# вопрос «настроить заново?», у остальных — сразу disable_<id>
-saved_pi="$(declare -f item_applied ask_yn_t apply_unattended disable_unattended apply_bbr disable_bbr)"
+# выбор «1 — настроить заново / 2 — выключить / Enter — назад», у остальных —
+# сразу disable_<id>. До 5.4 был вопрос да/нет, и «нет» выключало пункт
+saved_pi="$(declare -f item_applied ask_yn_t ask_text_t apply_unattended disable_unattended apply_bbr disable_bbr manage_zram manage_ready_zram apply_zram disable_zram)"
 ran=""
 item_applied() { return 0; }
 apply_unattended()   { ran="apply"; }
@@ -110,21 +112,51 @@ apply_bbr()          { ran="apply"; }
 disable_bbr()        { ran="disable"; }
 # shellcheck disable=SC2034  # читается process_item
 BULK_MODE=false
-ua_n=0; bbr_n=0
+ua_n=0; bbr_n=0; zr_n=0
 for i in "${!ITEM_IDS[@]}"; do
     [ "${ITEM_IDS[$i]}" = unattended ] && ua_n=$((i + 1))
     [ "${ITEM_IDS[$i]}" = bbr ] && bbr_n=$((i + 1))
+    [ "${ITEM_IDS[$i]}" = zram ] && zr_n=$((i + 1))
 done
-ask_yn_t() { return 0; }
-ran=""; process_item "$ua_n" >/dev/null 2>&1
-[ "$ran" = apply ] && ok "unattended: «да» — настроить заново" || bad "unattended, «да»: ${ran}"
-ask_yn_t() { return 1; }
-ran=""; process_item "$ua_n" >/dev/null 2>&1
-[ "$ran" = disable ] && ok "unattended: «нет» — выключить" || bad "unattended, «нет»: ${ran}"
+reply_with() { ANSWER="$1"; }
+# shellcheck disable=SC2034  # REPLY_TEXT читает reconf_choice
+ask_text_t() { REPLY_TEXT="$ANSWER"; }
+reply_with 1; ran=""; process_item "$ua_n" >/dev/null 2>&1
+[ "$ran" = apply ] && ok "unattended: «1» — настроить заново" || bad "unattended, «1»: ${ran}"
+reply_with 2; ran=""; process_item "$ua_n" >/dev/null 2>&1
+[ "$ran" = disable ] && ok "unattended: «2» — выключить" || bad "unattended, «2»: ${ran}"
+reply_with ''; ran=""; process_item "$ua_n" >/dev/null 2>&1
+[ -z "$ran" ] && ok "unattended: Enter — назад, ничего не трогаем" || bad "unattended, Enter: ${ran}"
+reply_with 'n'; ran=""; process_item "$ua_n" >/dev/null 2>&1
+[ -z "$ran" ] && ok "unattended: непонятный ввод — тоже назад" || bad "unattended, «n»: ${ran}"
 ask_yn_t() { return 0; }
 ran=""; process_item "$bbr_n" >/dev/null 2>&1
 [ "$ran" = disable ] && ok "bbr: без вопроса — переключатель" || bad "bbr: ${ran}"
 item_supports_reconf notify && ok "notify перенастраивается" || bad "notify не помечен usfc_item_reconf"
+
+# zram: свой экран управления вместо «выключить»
+manage_zram()  { ran="manage"; }
+apply_zram()   { ran="apply"; }
+disable_zram() { ran="disable"; }
+manage_ready_zram() { return 0; }
+ran=""; process_item "$zr_n" >/dev/null 2>&1
+[ "$ran" = manage ] && ok "zram: повторный выбор открывает экран «Память»" || bad "zram: ${ran}"
+manage_ready_zram() { return 1; }
+item_applied() { return 1; }
+ran=""; process_item "$zr_n" >/dev/null 2>&1
+[ "$ran" = apply ] && ok "zram: на голой машине — обычная настройка" || bad "zram без zram и свопа: ${ran}"
+manage_ready_zram() { return 0; }
+item_applied() { return 0; }
+# shellcheck disable=SC2034
+BULK_MODE=true
+ran=""; process_item "$zr_n" >/dev/null 2>&1
+[ "$ran" != manage ] && ok "zram: в пакете экрана нет" || bad "zram в пакете: ${ran}"
+# shellcheck disable=SC2034
+BULK_MODE=false; SWAPPINESS_BULK=30
+ran=""; process_item "$zr_n" >/dev/null 2>&1
+[ "$ran" = apply ] && ok "zram: --swappiness — применить, а не экран" || bad "zram с --swappiness: ${ran}"
+# shellcheck disable=SC2034
+SWAPPINESS_BULK=''
 eval "$saved_pi"
 # shellcheck disable=SC2034
 BULK_MODE=true

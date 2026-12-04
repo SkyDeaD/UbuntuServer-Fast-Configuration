@@ -60,8 +60,10 @@ build_header_info() {
     while read -r mk mv _; do
         case "$mk" in
             MemTotal:)  ram_mb=$(( mv / 1024 )) ;;
-            SwapTotal:) sw_total=$(( mv / 1024 )) ;;
-            SwapFree:)  sw_free=$(( mv / 1024 )) ;;
+            # с округлением: своп в 1 ГБ ядро показывает как 1048572 кБ
+            # (минус служебная страница), и без него вышло бы «1023 МБ»
+            SwapTotal:) sw_total=$(( (mv + 512) / 1024 )) ;;
+            SwapFree:)  sw_free=$(( (mv + 512) / 1024 )) ;;
         esac
     done 2>/dev/null < /proc/meminfo
     [[ "${ram_mb:-}" =~ ^[0-9]+$ ]] || ram_mb=0
