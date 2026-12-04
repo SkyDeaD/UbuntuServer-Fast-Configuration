@@ -246,11 +246,11 @@ fm_run() {  # fm_run <режим curl> — REPLY: код, вызовы curl, в�
             [ "$MODE" = old ] && [ "$par" = 1 ] && return 2
             for i in "${!urls[@]}"; do
                 rel="${urls[$i]##*/src/}"
-                case "$MODE" in skip|dead) [ "$rel" = lib/b.sh ] && { echo "22 ${outs[$i]}"; continue; } ;; esac
-                if [ "$MODE" = broken ] && [ "$rel" = lib/c.sh ]; then echo 'if then' > "${outs[$i]}"; echo "0 ${outs[$i]}"; continue; fi
+                case "$MODE" in skip|dead) [ "$rel" = lib/b.sh ] && { echo "22 0 ${outs[$i]}" >&2; continue; } ;; esac
+                if [ "$MODE" = broken ] && [ "$rel" = lib/c.sh ]; then echo 'if then' > "${outs[$i]}"; echo "0 8 ${outs[$i]}" >&2; continue; fi
                 # обрубок, который bash -n пропустит: судить можно только по коду
-                if [ "$MODE" = trunc ] && [ "$rel" = lib/c.sh ]; then echo 'c=' > "${outs[$i]}"; echo "18 ${outs[$i]}"; continue; fi
-                cp "$fm/remote/$rel" "${outs[$i]}"; echo "0 ${outs[$i]}"
+                if [ "$MODE" = trunc ] && [ "$rel" = lib/c.sh ]; then echo 'c=' > "${outs[$i]}"; echo "18 2 ${outs[$i]}" >&2; continue; fi
+                cp "$fm/remote/$rel" "${outs[$i]}"; echo "0 4 ${outs[$i]}" >&2
             done
         }
         usfc_fetch_to() { echo "one $1" >> "$fm/log"; [ "$MODE" = dead ] && [ "$1" = lib/b.sh ] && return 1; cp "$fm/remote/$1" "$2"; }
@@ -280,6 +280,37 @@ out="$(fm_run trunc)"
 out="$(fm_run dead)"
 [[ "$out" == *"rc=1 failed=lib/b.sh"* ]] && ok "сбой назван: lib/b.sh" || bad "сбой: $out"
 rm -rf "$fm"
+
+echo ""
+echo "обновление: показ скачанного (итог, список, без \\r вне терминала)"
+if command -v curl >/dev/null 2>&1; then
+    fp="$(mktemp -d)"
+    mkdir -p "$fp/remote/lib/items" "$fp/st" "$fp/root/lib/items"
+    echo 'a=1' > "$fp/remote/lib/core_a.sh"; echo 'b=1' > "$fp/remote/lib/core_b.sh"
+    echo 'i=1' > "$fp/remote/lib/items/zz.sh"
+    cp -r "$fp/remote/lib/." "$fp/root/lib/"
+    printf 'lib/core_a.sh\nlib/core_b.sh\nlib/items/zz.sh\n' > "$fp/root/MODULES"
+    echo 'b=2' > "$fp/root/lib/core_b.sh"   # живая отличается от новой
+    echo 'old=1' > "$fp/root/lib/gone.sh"
+    printf 'lib/core_a.sh\nlib/core_b.sh\nlib/gone.sh\n' > "$fp/root/MODULES"
+    # shellcheck disable=SC2034  # читается в usfc_fetch_many
+    fp_out="$( ( REPO_RAW_BASE="file://$fp/remote"; USFC_ROOT="$fp/root"; COLUMNS=60
+        REPLY_MANIFEST=(lib/core_a.sh lib/core_b.sh lib/items/zz.sh)
+        usfc_fetch_many "$fp/st" "${REPLY_MANIFEST[@]}" </dev/null; rc=$?
+        echo "rc=$rc"
+        usfc_fetch_summary "${REPLY_MANIFEST[@]}"
+        usfc_stage_diff "$fp/st" ) 2>&1 )"
+    [[ "$fp_out" == *"rc=0"* ]] && cmp -s "$fp/st/lib/items/zz.sh" "$fp/remote/lib/items/zz.sh" \
+        && ok "file:// через curl --parallel: файлы скачаны" || bad "file:// скачивание: $fp_out"
+    [[ "$fp_out" == *$'\r'* ]] && bad "вне терминала напечатан \\r" || ok "вне терминала \\r не печатается"
+    [[ "$fp_out" == *"3 модуля"* && "$fp_out" == *"ядро:"* && "$fp_out" == *"core_a core_b"* && "$fp_out" == *"пункты:"*"zz"* ]] \
+        && ok "итог и список по группам" || bad "итог: $fp_out"
+    [[ "$fp_out" == *"изменено 1 из 3: core_b"* && "$fp_out" == *"новых 1"* && "$fp_out" == *"удалено 1"* ]] \
+        && ok "diff со живой установкой: изменено/новых/удалено" || bad "diff: $fp_out"
+    rm -rf "$fp"
+else
+    echo "  (curl не найден — пропуск)"
+fi
 
 echo ""
 echo "обновление: сбой на середине замены возвращает всё"
