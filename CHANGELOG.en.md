@@ -47,8 +47,8 @@ Compatible with all 5.x scripts and answers files.
 - **An explicit `--swap N` is always applied,** not only when it differs from
   the recommendation by more than 10%. The swap file size is compared exactly,
   via `stat`, not via the rounded `swapon` output.
-- **`usfc export`** exports the size of the first swap file, not only
-  `/swapfile`, and your own `SWAPPINESS` value.
+- **`usfc export`** exports the size of the swap file usfc manages (the last
+  one in `swapon`), not only `/swapfile`, and your own `SWAPPINESS` value.
 
 ### Fixed
 
