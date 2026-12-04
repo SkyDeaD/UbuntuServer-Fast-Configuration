@@ -451,7 +451,8 @@ _usage_answer_flags() {
             time)  if [ "$USFC_LANG" = en ]; then name="${fl} <HH:MM|off>"; else name="${fl} <ЧЧ:ММ|off>"; fi ;;   # i18n-ok: пара на той же строке
             chat)  name="${fl} <chat_id|@channel>" ;;
             events) name="${fl} <ssh,ban,reboot>" ;;
-            algo)   name="${fl} <lz4|zstd>" ;;
+            algo)   name="${fl} <lz4|zstd|lzo-rle|lz4hc>" ;;
+            swappiness) name="${fl} <0..200>" ;;
             iplist) name="${fl} <IP,...>" ;;
             sshkey) if [ "$USFC_LANG" = en ]; then name="${fl} <key|gh:user>"; else name="${fl} <ключ|gh:user>"; fi ;;   # i18n-ok: пара на той же строке
             *)   name="${fl} <N>" ;;

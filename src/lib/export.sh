@@ -22,9 +22,10 @@ export_answer() {
     REPLY_EXPORT=''
     case "$1" in
         SWAP_MB)
-            [ -f /swapfile ] || return 1
-            v="$(stat -c %s /swapfile 2>/dev/null)" || return 1
-            REPLY_EXPORT="$((v / 1024 / 1024))" ;;
+            # Первый своп-файл, а не только /swapfile: у образов бывает /swap.img
+            zram_find_swapfile
+            [ -n "$REPLY_SWF_PATH" ] || return 1
+            REPLY_EXPORT="$REPLY_SWF_MB" ;;
         ZRAM_PERCENT)
             if [ -f /etc/systemd/zram-generator.conf ]; then
                 v="$(sed -n 's/^[[:space:]]*zram-size[[:space:]]*=.*ram[[:space:]]*\*[[:space:]]*\([0-9]\{1,\}\)[[:space:]]*\/[[:space:]]*100.*/\1/p' /etc/systemd/zram-generator.conf | tail -n 1)"
@@ -37,16 +38,19 @@ export_answer() {
             [ -n "$v" ] || return 1
             REPLY_EXPORT="$v" ;;
         ZRAM_ALGO)
-            v=""
-            if [ -f /etc/systemd/zram-generator.conf ]; then
-                v="$(sed -n 's/^[[:space:]]*compression-algorithm[[:space:]]*=[[:space:]]*\([a-z0-9]\{1,\}\).*/\1/p' /etc/systemd/zram-generator.conf | tail -n 1)"
-            fi
-            if [ -z "$v" ] && [ -f /etc/default/zramswap ]; then
-                v="$(sed -n 's/^[[:space:]]*ALGO=["'\'']\{0,1\}\([a-z0-9]\{1,\}\).*/\1/p' /etc/default/zramswap | tail -n 1)"
-            fi
-            case "$v" in lz4|zstd) REPLY_EXPORT="$v" ;; *) return 1 ;; esac ;;
+            # Тот же читатель, что у пункта: прежняя регулярка обрезала
+            # lzo-rle до lzo
+            zram_read_conf
+            zram_algo_known "$REPLY_ZRAM_CONF_ALGO" || return 1
+            REPLY_EXPORT="$REPLY_ZRAM_CONF_ALGO" ;;
         SYSCTL)
-            [ -f /etc/sysctl.d/99-zram.conf ] && REPLY_EXPORT=Y || REPLY_EXPORT=N ;;
+            [ -f "$ZRAM_SYSCTL_CONF" ] && REPLY_EXPORT=Y || REPLY_EXPORT=N ;;
+        SWAPPINESS)
+            # Только своё значение: рекомендованные 80 и так выставит SYSCTL=Y
+            [ -f "$ZRAM_SYSCTL_CONF" ] || return 1
+            zram_sysctl_target
+            [ "$REPLY_SW_TARGET" != 80 ] || return 1
+            REPLY_EXPORT="$REPLY_SW_TARGET" ;;
         NGINX_AUTOSTART|DOCKER_AUTOSTART)
             v=nginx; [ "$1" = DOCKER_AUTOSTART ] && v=docker
             command -v "$v" >/dev/null 2>&1 || return 1

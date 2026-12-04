@@ -55,8 +55,16 @@ build_header_info() {
     # os-release уже разобран в lib/os.sh — второй парсер здесь только
     # разъехался бы с первым
     os="$OS_PRETTY"
-    ram_mb="$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo 2>/dev/null)"
-    [[ "$ram_mb" =~ ^[0-9]+$ ]] || ram_mb=0
+    # RAM и своп одним проходом по /proc/meminfo: шапка рисуется на каждом экране
+    local sw_total=0 sw_free=0 mk mv _
+    while read -r mk mv _; do
+        case "$mk" in
+            MemTotal:)  ram_mb=$(( mv / 1024 )) ;;
+            SwapTotal:) sw_total=$(( mv / 1024 )) ;;
+            SwapFree:)  sw_free=$(( mv / 1024 )) ;;
+        esac
+    done 2>/dev/null < /proc/meminfo
+    [[ "${ram_mb:-}" =~ ^[0-9]+$ ]] || ram_mb=0
     free_mb="$(df -m / 2>/dev/null | awk 'NR==2{print $4}')"
     [[ "$free_mb" =~ ^[0-9]+$ ]] || free_mb=0
     up_s="$(< /proc/uptime)"; up_s="${up_s%%.*}"
@@ -71,15 +79,24 @@ build_header_info() {
     elif [ "$up_s" -ge 3600 ];  then up_txt="$((up_s / 3600)) ${u_h} $(( (up_s % 3600) / 60 )) ${u_m}"
     else                             up_txt="$((up_s / 60)) ${u_m}"
     fi
-    local lbl_disk lbl_free
+    local lbl_disk lbl_free lbl_swap swap_txt
     t "Диск" "Disk";        lbl_disk="$REPLY_T"
     t "свободно" "free";    lbl_free="$REPLY_T"
+    t "Своп" "Swap";        lbl_swap="$REPLY_T"
+    # Своп: занято / всего — видно, что сервер уже жмётся по памяти, ещё до
+    # того, как что-то начнёт тормозить. Нет свопа — так и пишем, это тоже сигнал
+    if [ "$sw_total" -gt 0 ]; then
+        swap_txt="$(fmt_size_mb $(( sw_total - sw_free ))) / $(fmt_size_mb "$sw_total")"
+    else
+        t "нет" "none"; swap_txt="${DIM}${REPLY_T}${NC}"
+    fi
 
     HEADER_INFO=(
         "${BOLD}${host}${NC}"
         "${DIM}${os:-Linux}${NC}"
         "${DIM}RAM${NC}    $(fmt_size_mb "$ram_mb")"
         "${DIM}${lbl_disk}${NC}   $(fmt_size_mb "$free_mb") ${lbl_free}"
+        "${DIM}${lbl_swap}${NC}   ${swap_txt}"
         "${DIM}Uptime${NC} ${up_txt}"
     )
 }

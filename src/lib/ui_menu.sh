@@ -267,29 +267,62 @@ preview_item() {
     return 0
 }
 
+# reconf_choice <название> → REPLY_RECONF: apply | disable | back.
+# Непонятный ввод и Enter — «назад»: случайная клавиша не должна выключать
+# настроенный пункт
+REPLY_RECONF=back
+reconf_choice() {
+    echo ""
+    log_info_t "«${1}» уже настроен:" "\"${1}\" is already set up:"
+    log_info_t "  1) настроить заново   2) выключить   Enter — назад, ничего не менять" \
+"  1) set it up again   2) turn it off   Enter — back, change nothing"
+    ask_text_t "Выбор" "Choice" ""
+    case "${REPLY_TEXT,,}" in
+        1) REPLY_RECONF=apply ;;
+        2) REPLY_RECONF=disable ;;
+        *) REPLY_RECONF=back ;;
+    esac
+}
+
 process_item() {
     local idx="$1" pos="${2:-}" total="${3:-}"
     local id="${ITEM_IDS[$((idx-1))]}" title="${ITEM_TITLES[$((idx-1))]}" prefix=""
     [ -n "$pos" ] && [ -n "$total" ] && prefix="${DIM}[${pos}/${total}]${NC} "
     echo ""
     local rc=0
-    ITEM_SKIP_REASON=''; ITEM_DONE=false
+    ITEM_SKIP_REASON=''; ITEM_DONE=false; ITEM_BACK=false
     # Пункт с явными новыми настройками (ufw с портами, unattended со
     # временем перезагрузки) — не переключатель, а «применить ещё раз»:
     # тот же отсев, что в filter_pending, иначе прогон ВЫКЛЮЧИЛ бы пункт
     local mode=apply
-    if item_supports_disable "$id" && item_applied "$id" \
+    if item_supports_manage "$id" && [ "$BULK_MODE" != true ] \
+       && ! _item_has_new_answers "$id" && "manage_ready_${id}"; then
+        # Свой экран управления (zram → «Память»): там и размеры, и
+        # выключение — одним из действий, а не ответом «нет» на вопрос
+        mode=manage
+    elif item_supports_disable "$id" && item_applied "$id" \
        && ! _item_has_new_answers "$id"; then
         mode=disable
         # Пункт с настройками (окно перезагрузки, получатель уведомлений):
-        # повторный выбор — прежде всего «поменять», а не сразу «выключить»
+        # повторный выбор — прежде всего «поменять», а не сразу «выключить».
+        # До 5.4 это был вопрос да/нет, где «нет» выключало пункт без отмены;
+        # теперь три варианта, и Enter ничего не меняет
         if item_supports_reconf "$id" && [ "$BULK_MODE" != true ]; then
-            echo ""
-            ask_yn_t "«${title}» уже настроен. Настроить заново? (нет — выключить)" \
-"\"${title}\" is already set up. Set it up again? (no — turn it off)" Y && mode=apply
+            reconf_choice "$title"; mode="$REPLY_RECONF"
         fi
     fi
-    if [ "$mode" = disable ]; then
+    if [ "$mode" = back ]; then
+        ITEM_BACK=true
+        log_info_t "Ничего не меняю" "Changing nothing"
+        return 0
+    elif [ "$mode" = manage ]; then
+        echo -e "  ${prefix}${CYAN}${BOLD}▸ ${title}${NC}"
+        hr
+        "manage_${id}"; rc=$?
+        # Экран — это набор действий, каждое со своим итогом выше; общий
+        # итог «пропущено» после него только сбивал бы с толку
+        ITEM_DONE=true
+    elif [ "$mode" = disable ]; then
         # У nginx и Docker disable_* — переключатель (см. комментарий там же),
         # и «Отключить» в шапке врало бы, когда сервис уже стоит и его поднимут
         local verb
@@ -323,6 +356,8 @@ item_result() {
     local id="${ITEM_IDS[$(($1 - 1))]}" rc="$2"
     if [ "$rc" -ne 0 ]; then
         t "✗ ошибка" "✗ failed"; REPLY_RESULT="${RED}${REPLY_T}${NC}"; REPLY_RESULT_KIND=fail
+    elif [ "${ITEM_BACK:-false}" = true ]; then
+        t "— без изменений" "— unchanged"; REPLY_RESULT="${DIM}${REPLY_T}${NC}"; REPLY_RESULT_KIND=skip
     elif [ "$ITEM_DONE" = true ] || "status_${id}" >/dev/null 2>&1; then
         t "✓ готово" "✓ done"; REPLY_RESULT="${GREEN}${REPLY_T}${NC}"; REPLY_RESULT_KIND=ok
     else

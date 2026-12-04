@@ -252,9 +252,19 @@ audit_sysctl() {
     sw="$(cat "${USFC_PROC_VM}"/swappiness 2>/dev/null)"
     vfs="$(cat "${USFC_PROC_VM}"/vfs_cache_pressure 2>/dev/null)"
     [[ "$sw" =~ ^[0-9]+$ ]] && [[ "$vfs" =~ ^[0-9]+$ ]] || return 0
-    if [ "$sw" = 80 ] && [ "$vfs" = 50 ]; then
+    # Цель — из нашего 99-zram.conf, если там своё значение: swappiness,
+    # выбранный на экране «Память», — не отклонение, а решение человека
+    zram_sysctl_target
+    local sw_t="$REPLY_SW_TARGET" vfs_t="$REPLY_VFS_TARGET"
+    if [ "$sw" = "$sw_t" ] && [ "$vfs" = "$vfs_t" ]; then
         _audit_t vm.tunables ok "sysctl под zram: swappiness=${sw}, vfs_cache_pressure=${vfs}" \
                     "sysctl for zram: swappiness=${sw}, vfs_cache_pressure=${vfs}"
+    elif [ -f "$ZRAM_SYSCTL_CONF" ]; then
+        audit_fix_item zram
+        _audit_t vm.tunables warn "sysctl не совпадает с ${ZRAM_SYSCTL_CONF}: swappiness=${sw}, vfs_cache_pressure=${vfs}" \
+                      "sysctl differs from ${ZRAM_SYSCTL_CONF}: swappiness=${sw}, vfs_cache_pressure=${vfs}" \
+                      "В файле ${sw_t} и ${vfs_t} — его что-то перебивает, смотри sysctl --system" \
+                      "The file says ${sw_t} and ${vfs_t} — something overrides it, check sysctl --system"
     else
         audit_fix_item zram
         _audit_t vm.tunables warn "sysctl не под zram: swappiness=${sw}, vfs_cache_pressure=${vfs}" \

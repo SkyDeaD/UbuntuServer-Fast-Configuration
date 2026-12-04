@@ -7,6 +7,7 @@ usfc_item zram защита "ZRAM + swap + earlyoom" \
     "ZRAM + swap + earlyoom" \
     "compressed memory, backup swap, OOM protection"
 usfc_item_toggle zram
+usfc_item_manage zram
 
 usfc_item_full zram "zram — сжатая память прямо в оперативке (по умолчанию 75% RAM, приоритет 100),
 плюс резервный swap-файл на диске с приоритетом 10, чтобы использовался только
@@ -164,7 +165,7 @@ zram_uses_generator() {
 
 zramswap_write_conf() {
     local pct="$1" algo="${2:-${ZRAM_ALGO_BULK:-lz4}}" f=/etc/default/zramswap content
-    case "$algo" in lz4|zstd) ;; *) algo=lz4 ;; esac
+    zram_algo_known "$algo" || algo=lz4
     content="$(cat "$f" 2>/dev/null)"
     # Два прохода: сперва узнать, у каких ключей есть активная строка. Новое
     # значение пишется в первую активную (а без неё — в первую закомментированную),
@@ -228,7 +229,7 @@ ZRAM_GENERATOR_CONF="${ZRAM_GENERATOR_CONF:-/etc/systemd/zram-generator.conf}"
 # нет секции — дописывается секция
 zram_generator_write_conf() {
     local pct="$1" algo="${2:-${ZRAM_ALGO_BULK:-lz4}}" f="$ZRAM_GENERATOR_CONF" cur=''
-    case "$algo" in lz4|zstd) ;; *) algo=lz4 ;; esac
+    zram_algo_known "$algo" || algo=lz4
     # Файл читается целиком до записи: чтение и запись в один путь через
     # конвейер гоняются друг с другом. Завершающий \n возвращаем явно (подстановка
     # команд его съедает), чтобы новая секция не склеилась с последней строкой
@@ -276,7 +277,7 @@ zram_generator_write_conf() {
 # zram_configure <процент> [алгоритм] — настроить и поднять zram; 0 — zram работает
 zram_configure() {
     local pct="$1" algo="${2:-${ZRAM_ALGO_BULK:-lz4}}"
-    case "$algo" in lz4|zstd) ;; *) algo=lz4 ;; esac
+    zram_check_algo "$algo"; algo="$REPLY_ZRAM_ALGO"
     if zram_uses_generator; then
         log_info_t "zram управляется systemd-zram-generator — настраиваю его, zram-tools не ставлю" \
 "zram is managed by systemd-zram-generator — configuring it instead of installing zram-tools"
@@ -300,6 +301,171 @@ zram_configure() {
     swapon --show --noheadings --raw 2>/dev/null | awk '{print $1}' | grep '^/dev/zram' >/dev/null
 }
 
+# ── Алгоритм, процент и sysctl: общие читатели ───────────────────────────────
+# Алгоритмы, которые usfc готов записать в конфиг. Что из них есть в ядре
+# этой машины, говорит /sys/block/zram0/comp_algorithm — по нему и сверяемся
+ZRAM_ALGOS_KNOWN='lz4 zstd lzo-rle lz4hc lzo'
+zram_algo_known() {
+    case " ${ZRAM_ALGOS_KNOWN} " in *" ${1:-?} "*) return 0 ;; esac
+    return 1
+}
+
+# zram_kernel_algos → REPLY_ZRAM_ALGOS (что умеет ядро, через пробел) и
+# REPLY_ZRAM_CUR_ALGO (текущий — в квадратных скобках). Код 1 — устройства
+# zram0 нет, и спросить ядро не у кого
+REPLY_ZRAM_ALGOS=''
+REPLY_ZRAM_CUR_ALGO=''
+zram_kernel_algos() {
+    REPLY_ZRAM_ALGOS=''; REPLY_ZRAM_CUR_ALGO=''
+    local f="${USFC_SYSFS}/block/zram0/comp_algorithm" line w words=()
+    [ -r "$f" ] || return 1
+    read -r line < "$f" || [ -n "$line" ] || return 1
+    # Через массив, а не `for w in $line`: «[lz4]» — это ещё и глоб-шаблон,
+    # и файл «l» в текущем каталоге подменил бы имя алгоритма
+    read -ra words <<< "$line"
+    for w in "${words[@]}"; do
+        if [[ "$w" == \[*\] ]]; then w="${w#[}"; w="${w%]}"; REPLY_ZRAM_CUR_ALGO="$w"; fi
+        REPLY_ZRAM_ALGOS="${REPLY_ZRAM_ALGOS}${REPLY_ZRAM_ALGOS:+ }${w}"
+    done
+    [ -n "$REPLY_ZRAM_ALGOS" ]
+}
+
+# zram_read_conf → REPLY_ZRAM_PCT и REPLY_ZRAM_CONF_ALGO из того конфига, которым
+# zram на самом деле управляется: генератор или zram-tools. Пусто — не задано.
+# До 5.4 ручная перенастройка брала процент только из zramswap, а алгоритм не
+# брала вовсе — и молча сбрасывала выбранный когда-то zstd обратно в lz4
+REPLY_ZRAM_PCT=''
+REPLY_ZRAM_CONF_ALGO=''
+zram_read_conf() {
+    REPLY_ZRAM_PCT=''; REPLY_ZRAM_CONF_ALGO=''
+    local line insec=false
+    local re_size='^[[:space:]]*zram-size[[:space:]]*=.*ram[[:space:]]*\*[[:space:]]*([0-9]+)[[:space:]]*/[[:space:]]*100'
+    local re_galgo='^[[:space:]]*compression-algorithm[[:space:]]*=[[:space:]]*([a-z0-9-]+)'
+    local re_pct="^[[:space:]]*PERCENT=[\"']?([0-9]+)"
+    local re_algo="^[[:space:]]*ALGO=[\"']?([a-z0-9-]+)"
+    if [ -f "$ZRAM_GENERATOR_CONF" ] && zram_uses_generator; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            if [[ "$line" =~ ^[[:space:]]*\[ ]]; then
+                if [[ "$line" =~ ^[[:space:]]*\[zram0\] ]]; then insec=true; else insec=false; fi
+                continue
+            fi
+            [ "$insec" = true ] || continue
+            if [[ "$line" =~ $re_size ]]; then REPLY_ZRAM_PCT="${BASH_REMATCH[1]}"
+            elif [[ "$line" =~ $re_galgo ]]; then REPLY_ZRAM_CONF_ALGO="${BASH_REMATCH[1]}"; fi
+        done < "$ZRAM_GENERATOR_CONF"
+    elif [ -f /etc/default/zramswap ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            if [[ "$line" =~ $re_pct ]]; then REPLY_ZRAM_PCT="${BASH_REMATCH[1]}"
+            elif [[ "$line" =~ $re_algo ]]; then REPLY_ZRAM_CONF_ALGO="${BASH_REMATCH[1]}"; fi
+        done < /etc/default/zramswap
+    fi
+    return 0
+}
+
+# zram_default_algo → REPLY_ZRAM_ALGO: флаг/файл ответов, затем уже записанный
+# конфиг, затем lz4. Текущий алгоритм ядра сюда сознательно не входит: у
+# голого устройства это заводской lzo-rle, а не чей-то выбор
+REPLY_ZRAM_ALGO=lz4
+zram_default_algo() {
+    local a="${ZRAM_ALGO_BULK:-}"
+    if [ -z "$a" ]; then
+        zram_read_conf
+        zram_algo_known "$REPLY_ZRAM_CONF_ALGO" && a="$REPLY_ZRAM_CONF_ALGO"
+    fi
+    zram_algo_known "$a" || a=lz4
+    REPLY_ZRAM_ALGO="$a"
+}
+
+# zram_default_pct → REPLY_ZRAM_PCT_DEF: флаг/файл ответов, конфиг, 75
+REPLY_ZRAM_PCT_DEF=75
+zram_default_pct() {
+    local p="${ZRAM_BULK_PERCENT:-}"
+    if [ -z "$p" ]; then zram_read_conf; p="$REPLY_ZRAM_PCT"; fi
+    [[ "$p" =~ ^[0-9]+$ ]] && [ "$((10#$p))" -ge 1 ] && [ "$((10#$p))" -le 400 ] || p=75
+    REPLY_ZRAM_PCT_DEF="$((10#$p))"
+}
+
+# zram_ask_percent <дефолт> → процент 1..400 в stdout (как ask_value).
+# Вне диапазона — дефолт: при 0% устройство не поднимется, а 5000% отдали
+# бы под zram в 50 раз больше памяти, чем есть. Флаг --zram это и так
+# проверял, а ручной ввод — нет
+zram_ask_percent() {
+    local def="${1:-75}" v
+    [[ "$def" =~ ^[0-9]+$ ]] && [ "$def" -ge 1 ] && [ "$def" -le 400 ] || def=75
+    v="$(ask_value_t "Размер zram в % от RAM?" "zram size, % of RAM?" "$def")"
+    if ! [[ "$v" =~ ^[0-9]+$ ]] || [ "$v" -lt 1 ] || [ "$v" -gt 400 ]; then
+        log_warn_t "Процент zram — от 1 до 400, беру ${def}" "The zram percentage must be 1 to 400 — using ${def}"
+        v="$def"
+    fi
+    echo "$v"
+}
+
+# zram_check_algo <алгоритм> → REPLY_ZRAM_ALGO: тот же, если ядро его знает
+# (или спросить ядро не у кого), иначе lz4 — с объяснением. Неизвестный ядру
+# алгоритм не поднимет устройство, и своп молча останется без zram
+zram_check_algo() {
+    local a="${1:-lz4}"
+    zram_algo_known "$a" || a=lz4
+    REPLY_ZRAM_ALGO="$a"
+    zram_kernel_algos || return 0
+    case " ${REPLY_ZRAM_ALGOS} " in *" ${a} "*) return 0 ;; esac
+    log_warn_t "Ядро этой машины не умеет ${a} (есть: ${REPLY_ZRAM_ALGOS}) — беру lz4" \
+"This kernel does not support ${a} (available: ${REPLY_ZRAM_ALGOS}) — using lz4"
+    REPLY_ZRAM_ALGO=lz4
+}
+
+# Свой файл sysctl. Путь — переменная ради тестов
+ZRAM_SYSCTL_CONF="${ZRAM_SYSCTL_CONF:-/etc/sysctl.d/99-zram.conf}"
+
+# zram_sysctl_target → REPLY_SW_TARGET / REPLY_VFS_TARGET: что должно стоять.
+# Флаг --swappiness, затем наш же файл (человек мог выбрать своё значение на
+# экране «Память» — тогда это и есть цель, а не «отклонение от 80»), затем
+# рекомендация 80/50. Без этого аудит называл бы выбранные 10 «не под zram»,
+# а следующий прогон предлагал бы их перезаписать
+REPLY_SW_TARGET=80
+REPLY_VFS_TARGET=50
+zram_sysctl_target() {
+    REPLY_SW_TARGET=80; REPLY_VFS_TARGET=50
+    local line
+    if [ -f "$ZRAM_SYSCTL_CONF" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            line="${line//[[:space:]]/}"
+            case "$line" in
+                vm.swappiness=*)          [[ "${line#*=}" =~ ^[0-9]+$ ]] && REPLY_SW_TARGET="${line#*=}" ;;
+                vm.vfs_cache_pressure=*)  [[ "${line#*=}" =~ ^[0-9]+$ ]] && REPLY_VFS_TARGET="${line#*=}" ;;
+            esac
+        done < "$ZRAM_SYSCTL_CONF"
+    fi
+    [ -n "${SWAPPINESS_BULK:-}" ] && REPLY_SW_TARGET="$SWAPPINESS_BULK"
+    return 0
+}
+
+# zram_write_sysctl <swappiness> <vfs_cache_pressure> — записать, применить и
+# перечитать /proc. 0 — значения реально встали
+zram_write_sysctl() {
+    local sw="$1" vfs="$2" cur_sw cur_vfs new_sw new_vfs
+    cur_sw="$(cat "${USFC_PROC_VM}"/swappiness 2>/dev/null || echo '?')"
+    cur_vfs="$(cat "${USFC_PROC_VM}"/vfs_cache_pressure 2>/dev/null || echo '?')"
+    printf 'vm.swappiness=%s\nvm.vfs_cache_pressure=%s\n' "$sw" "$vfs" | write_file "$ZRAM_SYSCTL_CONF"
+    sysctl --system >/dev/null 2>&1
+    # Не верим на слово: перечитываем /proc. Раньше здесь безусловно
+    # печаталось «sysctl применён» сразу под строкой со СТАРЫМИ числами —
+    # и это читалось как «рекомендуется, но не сделано». Теперь видно
+    # результат, а если файл кто-то переопределяет — видно и это
+    new_sw="$(cat "${USFC_PROC_VM}"/swappiness 2>/dev/null || echo '?')"
+    new_vfs="$(cat "${USFC_PROC_VM}"/vfs_cache_pressure 2>/dev/null || echo '?')"
+    if [ "$USFC_DRY_RUN" = true ] || { [ "$new_sw" = "$sw" ] && [ "$new_vfs" = "$vfs" ]; }; then
+        log_success_t "sysctl применён: swappiness ${cur_sw} → ${sw}, vfs_cache_pressure ${cur_vfs} → ${vfs}" \
+"sysctl applied: swappiness ${cur_sw} → ${sw}, vfs_cache_pressure ${cur_vfs} → ${vfs}"
+        return 0
+    fi
+    log_warn_t "sysctl не применился: swappiness=${new_sw}, vfs_cache_pressure=${new_vfs}" \
+"sysctl did not take effect: swappiness=${new_sw}, vfs_cache_pressure=${new_vfs}"
+    log_info_t "Что-то перебивает ${ZRAM_SYSCTL_CONF} — смотри ${BOLD}sysctl --system${NC}" \
+"Something overrides ${ZRAM_SYSCTL_CONF} — check ${BOLD}sysctl --system${NC}"
+    return 1
+}
+
 # Вопросы пакетного режима — те же, что задаёт apply_zram (см. lib/bulk.sh)
 preask_zram() {
     read_swap_state
@@ -312,7 +478,8 @@ preask_zram() {
         # shellcheck disable=SC2034  # ZRAM_RECONF_BULK читается через ask_bulk_yn
         if ask_yn_t "Перенастроить zram под рекомендованные значения?" "Reconfigure zram to the recommended values?" N; then
             ZRAM_RECONF_BULK=Y
-            ZRAM_BULK_PERCENT="$(ask_value_t "Размер zram в % от RAM?" "zram size, % of RAM?" 75)"
+            zram_default_pct
+            ZRAM_BULK_PERCENT="$(zram_ask_percent "$REPLY_ZRAM_PCT_DEF")"
         else
             ZRAM_RECONF_BULK=N
         fi
@@ -320,7 +487,7 @@ preask_zram() {
         echo ""
         log_info_t "zram — сжатая память вместо свопа на диске: быстрее и не треплет SSD. 75% — разумный дефолт" \
 "zram is compressed memory instead of on-disk swap: faster, and it spares the SSD. 75% is a sensible default"
-        ZRAM_BULK_PERCENT="$(ask_value_t "Размер zram в % от RAM?" "zram size, % of RAM?" 75)"
+        ZRAM_BULK_PERCENT="$(zram_ask_percent 75)"
     fi
     if [ "$SWAP_ACTIVE" != true ]; then
         echo ""
@@ -339,13 +506,17 @@ preask_zram() {
     # sysctl — такая же рекомендация пункта. Прежний дефолт вычислялся из
     # текущих значений и выпадал в «нет» на любой машине, где их хоть немного
     # трогали, — рекомендация тихо не применялась (tests/test_sysctl.sh)
+    # Явный --swappiness — уже ответ: спрашивать «применить рекомендованные?»
+    # поверх него значило бы предложить перетереть его же
+    [ -n "${SWAPPINESS_BULK:-}" ] && return 0
     local cur_sw cur_vfs
     cur_sw="$(cat "${USFC_PROC_VM}"/swappiness 2>/dev/null || echo '?')"
     cur_vfs="$(cat "${USFC_PROC_VM}"/vfs_cache_pressure 2>/dev/null || echo '?')"
-    if ! { [ "$cur_sw" = "80" ] && [ "$cur_vfs" = "50" ]; }; then
+    zram_sysctl_target
+    if ! { [ "$cur_sw" = "$REPLY_SW_TARGET" ] && [ "$cur_vfs" = "$REPLY_VFS_TARGET" ]; }; then
         echo ""
-        log_info_t "Сейчас swappiness=${cur_sw}, vfs_cache_pressure=${cur_vfs}. Под zram рекомендуются 80 и 50: своп быстрый, и отдавать в него страницы охотнее выгодно" \
-"Currently swappiness=${cur_sw}, vfs_cache_pressure=${cur_vfs}. With zram 80 and 50 are recommended: swap is fast here, so paging out more eagerly pays off"
+        log_info_t "Сейчас swappiness=${cur_sw}, vfs_cache_pressure=${cur_vfs}. Под zram рекомендуются ${REPLY_SW_TARGET} и ${REPLY_VFS_TARGET}: своп быстрый, и отдавать в него страницы охотнее выгодно" \
+"Currently swappiness=${cur_sw}, vfs_cache_pressure=${cur_vfs}. With zram ${REPLY_SW_TARGET} and ${REPLY_VFS_TARGET} are recommended: swap is fast here, so paging out more eagerly pays off"
         if ask_yn_t "Применить рекомендованные значения sysctl?" "Apply the recommended sysctl values?"; then
             SYSCTL_BULK=Y
         else
@@ -396,13 +567,13 @@ zram_fix_swap_prios() {
 }
 
 status_zram() {
-    local zram_ok=false swap_ok=false fstab_ok=true
+    local zram_ok=false swap_ok=false fstab_ok=true zram_sz='' swap_sz=''
     local n t s u p
     while read -r n t s u p; do
         case "$n" in
-            /dev/zram*) [ "$p" = "100" ] && zram_ok=true ;;
+            /dev/zram*) [ "$p" = "100" ] && zram_ok=true; zram_sz="$s" ;;
             *)
-                [ "$p" = "10" ] && swap_ok=true
+                [ "$p" = "10" ] && swap_ok=true; [ -z "$swap_sz" ] && swap_sz="$s"
                 # Рабочий приоритет без записи в fstab после перезагрузки
                 # пропадает. Считать такое «настроено» нельзя: пункт —
                 # переключатель, и повторный выбор выключил бы его, вместо
@@ -416,7 +587,11 @@ status_zram() {
         st "$YELLOW" "! приоритет свопа не записан в fstab" "! swap priority not in fstab"; return 1
     fi
     if [ "$zram_ok" = true ] && [ "$swap_ok" = true ]; then
-        st "$GREEN" "✓ настроено" "✓ configured"; return 0
+        # Цифры прямо в таблице: размер zram, алгоритм и размер свопа видны
+        # без захода в пункт. Всё из уже прочитанного swapon и sysfs — без
+        # лишних процессов, статус пересчитывается после каждого действия
+        zram_kernel_algos
+        st "$GREEN" "✓ zram ${zram_sz} ${REPLY_ZRAM_CUR_ALGO:-} · своп ${swap_sz}" "✓ zram ${zram_sz} ${REPLY_ZRAM_CUR_ALGO:-} · swap ${swap_sz}"; return 0
     elif [ "$zram_ok" = true ] || [ "$swap_ok" = true ]; then
         st "$YELLOW" "! настроено частично" "! partially configured"; return 1
     else
@@ -428,29 +603,36 @@ apply_zram() {
     read_swap_state
     local zram_active="$ZRAM_ACTIVE" zram_prio="$ZRAM_PRIO" \
           swap_active="$SWAP_ACTIVE" swap_prio="$SWAP_PRIO" swap_path="$SWAP_PATH" \
-          zram_algo="${ZRAM_ALGO_BULK:-lz4}"
-    case "$zram_algo" in lz4|zstd) ;; *) zram_algo=lz4 ;; esac
+          zram_algo
+    # Алгоритм по умолчанию — уже записанный в конфиг, а не всегда lz4: иначе
+    # любая перенастройка молча сбрасывала выбранный когда-то zstd
+    zram_default_algo; zram_algo="$REPLY_ZRAM_ALGO"
+    zram_default_pct
 
     if [ "$zram_active" = true ]; then
         if [ "$zram_prio" = "100" ]; then
-            local cur_algo=''
-            if [ -n "${ZRAM_ALGO_BULK:-}" ] && [ -r "${USFC_SYSFS}/block/zram0/comp_algorithm" ]; then
-                cur_algo="$(grep -oE '\[[^]]+\]' "${USFC_SYSFS}/block/zram0/comp_algorithm" 2>/dev/null | tr -d '[]')"
-            fi
+            # Перенастраиваем, только если явно попросили другое: флаг или
+            # файл ответов с алгоритмом или процентом, отличным от текущего
+            local cur_algo='' want_reconf=false
+            zram_kernel_algos && cur_algo="$REPLY_ZRAM_CUR_ALGO"
+            zram_read_conf
             if [ -n "${ZRAM_ALGO_BULK:-}" ] && [ -n "$cur_algo" ] && [ "$cur_algo" != "$zram_algo" ]; then
                 log_info_t "zram работает на ${cur_algo}, переключаю на ${zram_algo}" \
 "zram runs with ${cur_algo}, switching to ${zram_algo}"
+                want_reconf=true
+            fi
+            if [ -n "${ZRAM_BULK_PERCENT:-}" ] && [ "${REPLY_ZRAM_PCT:-}" != "$REPLY_ZRAM_PCT_DEF" ]; then
+                log_info_t "Размер zram: ${REPLY_ZRAM_PCT:-?}% → ${REPLY_ZRAM_PCT_DEF}% RAM" \
+"zram size: ${REPLY_ZRAM_PCT:-?}% → ${REPLY_ZRAM_PCT_DEF}% of RAM"
+                want_reconf=true
+            fi
+            if [ "$want_reconf" = true ]; then
                 if zram_swapoff_fits; then
-                    local cur_percent zram_percent
-                    if zram_uses_generator && [ -f "$ZRAM_GENERATOR_CONF" ]; then
-                        cur_percent="$(sed -n 's/^[[:space:]]*zram-size[[:space:]]*=.*ram[[:space:]]*\*[[:space:]]*\([0-9]\{1,\}\)[[:space:]]*\/[[:space:]]*100.*/\1/p' "$ZRAM_GENERATOR_CONF" 2>/dev/null | tail -n 1)"
-                    fi
-                    [ -z "${cur_percent:-}" ] && cur_percent="$(grep -oP '^PERCENT=\K[0-9]+' /etc/default/zramswap 2>/dev/null)"
-                    [ -z "$cur_percent" ] && cur_percent=75
-                    zram_percent="$(ask_value_t "Размер zram в % от RAM?" "zram size, % of RAM?" "${ZRAM_BULK_PERCENT:-$cur_percent}")"
+                    local zram_percent
+                    zram_percent="$(zram_ask_percent "$REPLY_ZRAM_PCT_DEF")"
                     if zram_configure "$zram_percent" "$zram_algo"; then
-                        log_success_t "zram перенастроен (${zram_percent}% RAM, ${zram_algo})" \
-"zram reconfigured (${zram_percent}% of RAM, ${zram_algo})"
+                        log_success_t "zram перенастроен (${zram_percent}% RAM, ${REPLY_ZRAM_ALGO})" \
+"zram reconfigured (${zram_percent}% of RAM, ${REPLY_ZRAM_ALGO})"
                     else
                         zram_report_start_failure
                     fi
@@ -464,13 +646,11 @@ apply_zram() {
 "zram is active but its priority is ${zram_prio} (100 recommended) — looks hand-tuned"
             if ask_bulk_yn ZRAM_RECONF_BULK "Перенастроить под рекомендованные значения?" "Reconfigure it to the recommended values?" N \
                 && zram_swapoff_fits; then
-                local cur_percent zram_percent
-                cur_percent="$(grep -oP '^PERCENT=\K[0-9]+' /etc/default/zramswap 2>/dev/null)"
-                [ -z "$cur_percent" ] && cur_percent=75
-                zram_percent="$(ask_value_t "Размер zram в % от RAM?" "zram size, % of RAM?" "${ZRAM_BULK_PERCENT:-$cur_percent}")"
+                local zram_percent
+                zram_percent="$(zram_ask_percent "$REPLY_ZRAM_PCT_DEF")"
                 if zram_configure "$zram_percent" "$zram_algo"; then
-                    log_success_t "zram перенастроен (${zram_percent}% RAM, ${zram_algo})" \
-"zram reconfigured (${zram_percent}% of RAM, ${zram_algo})"
+                    log_success_t "zram перенастроен (${zram_percent}% RAM, ${REPLY_ZRAM_ALGO})" \
+"zram reconfigured (${zram_percent}% of RAM, ${REPLY_ZRAM_ALGO})"
                 else
                     zram_report_start_failure
                 fi
@@ -482,10 +662,10 @@ apply_zram() {
         # «попробуйте вручную», который заведомо не поможет
         if zram_ensure_module; then
             local zram_percent
-            zram_percent="$(ask_value_t "Размер zram в % от RAM?" "zram size, % of RAM?" "${ZRAM_BULK_PERCENT:-75}")"
+            zram_percent="$(zram_ask_percent "$REPLY_ZRAM_PCT_DEF")"
             if zram_configure "$zram_percent" "$zram_algo"; then
-                log_success_t "zram установлен и настроен (${zram_percent}% RAM, ${zram_algo})" \
-"zram installed and configured (${zram_percent}% of RAM, ${zram_algo})"
+                log_success_t "zram установлен и настроен (${zram_percent}% RAM, ${REPLY_ZRAM_ALGO})" \
+"zram installed and configured (${zram_percent}% of RAM, ${REPLY_ZRAM_ALGO})"
             else
                 zram_report_start_failure
             fi
@@ -511,7 +691,11 @@ apply_zram() {
                 # риск для данных, такое не место в меню быстрой настройки
                 log_info_t "Тип свопа — ${SWAP_TYPE:-?}, размер разделов этот скрипт не меняет" \
 "Swap type is ${SWAP_TYPE:-?}; this script does not resize partitions"
-            elif swap_needs_resize "$SWAP_SIZE_MB" "$sw_target"; then
+            # Явно заданный размер (--swap, файл ответов) применяется всегда, а
+            # не только при расхождении с рекомендацией больше 10%: человек
+            # попросил конкретное число. Порог — только для собственного совета
+            elif { [ -n "${SWAP_BULK_MB:-}" ] && [ "$SWAP_SIZE_MB" != "$SWAP_BULK_MB" ]; } \
+                 || swap_needs_resize "$SWAP_SIZE_MB" "$sw_target"; then
                 if [ -n "${SWAP_BULK_MB:-}" ]; then
                     log_info_t "Задан размер swap-файла: ${BOLD}${SWAP_BULK_MB} МБ${NC} (сейчас ${SWAP_SIZE_MB} МБ)" \
 "Requested swap file size: ${BOLD}${SWAP_BULK_MB} MB${NC} (currently ${SWAP_SIZE_MB} MB)"
@@ -590,6 +774,10 @@ apply_zram() {
 
 disable_zram() {
     if ask_yn_t "Выключить zram-устройство (swapfile на диске НЕ трогается)?" "Disable the zram device (the on-disk swapfile is NOT touched)?" N; then
+        # Выключение распаковывает всё содержимое zram обратно в RAM — та же
+        # опасность, что у перенастройки, и та же проверка. До 5.4 её здесь
+        # не было: на маленьком VPS это был прямой путь к OOM-killer
+        zram_swapoff_fits || return 1
         if zram_uses_generator; then
             # у генератора нет «disable»: устройство описывает конфиг, без
             # него после перезагрузки zram просто не создаётся
@@ -611,17 +799,22 @@ zram_apply_sysctl() {
     local cur_sw cur_vfs
     cur_sw="$(cat "${USFC_PROC_VM}"/swappiness 2>/dev/null || echo '?')"
     cur_vfs="$(cat "${USFC_PROC_VM}"/vfs_cache_pressure 2>/dev/null || echo '?')"
-    if [ "$cur_sw" = "80" ] && [ "$cur_vfs" = "50" ]; then
-        log_success_t "sysctl уже настроен как рекомендуется" \
-"sysctl already matches the recommendation"
+    zram_sysctl_target
+    local sw_t="$REPLY_SW_TARGET" vfs_t="$REPLY_VFS_TARGET"
+    if [ "$cur_sw" = "$sw_t" ] && [ "$cur_vfs" = "$vfs_t" ]; then
+        log_success_t "sysctl уже настроен: swappiness=${cur_sw}, vfs_cache_pressure=${cur_vfs}" \
+"sysctl already set: swappiness=${cur_sw}, vfs_cache_pressure=${cur_vfs}"
     else
-        log_info_t "Сейчас: swappiness=${cur_sw}, vfs_cache_pressure=${cur_vfs} ${DIM}(рекомендуется 80/50)${NC}" \
-"Currently: swappiness=${cur_sw}, vfs_cache_pressure=${cur_vfs} ${DIM}(80/50 recommended)${NC}"
+        log_info_t "Сейчас: swappiness=${cur_sw}, vfs_cache_pressure=${cur_vfs} ${DIM}(цель ${sw_t}/${vfs_t})${NC}" \
+"Currently: swappiness=${cur_sw}, vfs_cache_pressure=${cur_vfs} ${DIM}(target ${sw_t}/${vfs_t})${NC}"
         # Ответ из предзапроса, если он был: в пакетном прогоне ask_yn вопросов
         # не задаёт, и решать за человека, глядя на текущие значения, — плохая
         # замена тому, чтобы спросить заранее
         local want_sysctl=false
-        if [ -n "$SYSCTL_BULK" ]; then
+        if [ -n "${SWAPPINESS_BULK:-}" ]; then
+            # явное число из --swappiness — это и есть согласие
+            want_sysctl=true
+        elif [ -n "$SYSCTL_BULK" ]; then
             [ "$SYSCTL_BULK" = Y ] && want_sysctl=true
         else
             # Дефолт «да»: это рекомендация пункта, и на машине, где значения
@@ -645,31 +838,356 @@ zram_apply_sysctl() {
 "These are not the stock values — they look hand-tuned"
                 sysctl_default=N
             fi
-            ask_yn_t "Применить рекомендованные значения sysctl?" \
-                     "Apply the recommended sysctl values?" "$sysctl_default" && want_sysctl=true
+            ask_yn_t "Применить swappiness=${sw_t}, vfs_cache_pressure=${vfs_t}?" \
+                     "Apply swappiness=${sw_t}, vfs_cache_pressure=${vfs_t}?" "$sysctl_default" && want_sysctl=true
         fi
         if [ "$want_sysctl" = true ]; then
-            printf 'vm.swappiness=80\nvm.vfs_cache_pressure=50\n' | write_file /etc/sysctl.d/99-zram.conf
-            sysctl --system >/dev/null 2>&1
-            # Не верим на слово: перечитываем /proc. Раньше здесь безусловно
-            # печаталось «sysctl применён» сразу под строкой со СТАРЫМИ числами —
-            # и это читалось как «рекомендуется, но не сделано». Теперь видно
-            # результат, а если файл кто-то переопределяет — видно и это
-            local new_sw new_vfs
-            new_sw="$(cat "${USFC_PROC_VM}"/swappiness 2>/dev/null || echo '?')"
-            new_vfs="$(cat "${USFC_PROC_VM}"/vfs_cache_pressure 2>/dev/null || echo '?')"
-            if [ "$new_sw" = "80" ] && [ "$new_vfs" = "50" ]; then
-                log_success_t "sysctl применён: swappiness ${cur_sw} → ${new_sw}, vfs_cache_pressure ${cur_vfs} → ${new_vfs}" \
-"sysctl applied: swappiness ${cur_sw} → ${new_sw}, vfs_cache_pressure ${cur_vfs} → ${new_vfs}"
-            else
-                log_warn_t "sysctl не применился: swappiness=${new_sw}, vfs_cache_pressure=${new_vfs}" \
-"sysctl did not take effect: swappiness=${new_sw}, vfs_cache_pressure=${new_vfs}"
-                log_info_t "Что-то перебивает /etc/sysctl.d/99-zram.conf — смотри ${BOLD}sysctl --system${NC}" \
-"Something overrides /etc/sysctl.d/99-zram.conf — check ${BOLD}sysctl --system${NC}"
-            fi
+            zram_write_sysctl "$sw_t" "$vfs_t"
         else
             log_info_t "Оставляю sysctl как есть (swappiness=${cur_sw}, vfs_cache_pressure=${cur_vfs})" \
 "Leaving sysctl alone (swappiness=${cur_sw}, vfs_cache_pressure=${cur_vfs})"
         fi
     fi
+}
+
+# ═══════════════════════════════════════════════════════════════
+# Экран «Память»: повторный выбор уже настроенного пункта
+# ═══════════════════════════════════════════════════════════════
+# До 5.4 повторный выбор zram вёл прямо в «выключить», а поменять размер
+# свопа, алгоритм сжатия или swappiness было негде: ресайз предлагался, только
+# если размер расходится с рекомендацией больше чем на 10%, алгоритм — только
+# флагом, swappiness — только «рекомендованные 80, да или нет». Теперь всё это —
+# один экран с текущими значениями и действиями. Пакет и `usfc apply` его не
+# видят: process_item зовёт manage_zram только в одиночном выборе из меню.
+
+# manage_ready_zram — есть ли чем управлять: zram или любой своп уже работает.
+# Голая машина идёт обычным apply_zram — там нечего показывать
+manage_ready_zram() {
+    read_swap_state
+    [ "$ZRAM_ACTIVE" = true ] || [ "$SWAP_ACTIVE" = true ]
+}
+
+# zram_find_swapfile → REPLY_SWF_PATH/REPLY_SWF_MB/REPLY_SWF_USED_MB/REPLY_SWF_PRIO —
+# первый своп-ФАЙЛ (read_swap_state считает основным последний своп любого
+# типа, а менять размер можно только у файла). REPLY_SWF_PART — раздел или
+# LVM, если он есть: о нём надо сказать, но трогать его нельзя
+REPLY_SWF_PATH=''; REPLY_SWF_MB=0; REPLY_SWF_USED_MB=0; REPLY_SWF_PRIO=''; REPLY_SWF_PART=''
+zram_find_swapfile() {
+    REPLY_SWF_PATH=''; REPLY_SWF_MB=0; REPLY_SWF_USED_MB=0; REPLY_SWF_PRIO=''; REPLY_SWF_PART=''
+    local n t s u p bytes
+    while read -r n t s u p; do
+        case "$n" in /dev/zram*) continue ;; esac
+        if [ "$t" = file ] && [ -z "$REPLY_SWF_PATH" ]; then
+            REPLY_SWF_PATH="$n"; REPLY_SWF_PRIO="$p"
+            REPLY_SWF_MB="$(human_to_mb "$s")"; REPLY_SWF_USED_MB="$(human_to_mb "$u")"
+            bytes="$(stat -c %s "$n" 2>/dev/null)"
+            [[ "$bytes" =~ ^[0-9]+$ ]] && REPLY_SWF_MB=$(( bytes / 1048576 ))
+        elif [ "$t" != file ] && [ -z "$REPLY_SWF_PART" ]; then
+            REPLY_SWF_PART="$n"
+        fi
+    done < <(swapon --show --noheadings --raw 2>/dev/null)
+    return 0
+}
+
+# _mem_row <подпись> <значение> — строка сводки с выровненной подписью.
+# Не printf %-12s: в C.UTF-8 bash считает ширину в байтах, и русские подписи
+# разъехались бы с английскими
+_mem_row() {
+    visible_len "$1"
+    local pad=$(( 12 - REPLY_LEN ))
+    [ "$pad" -lt 1 ] && pad=1
+    printf '  %b%s%b%*s%b\n' "$DIM" "$1" "$NC" "$pad" '' "$2"
+}
+
+# zram_mem_summary — что сейчас с памятью, одним блоком
+zram_mem_summary() {
+    local sys="${USFC_SYSFS}/block/zram0" line f=() v ratio='' val lbl
+    zram_read_conf; zram_kernel_algos; zram_find_swapfile
+    echo ""
+    t "zram" "zram"; lbl="$REPLY_T"
+    if [ "$ZRAM_ACTIVE" = true ]; then
+        local disk_mb=0 orig=0 compr=0
+        [ -r "${sys}/disksize" ] && read -r v < "${sys}/disksize" && [[ "$v" =~ ^[0-9]+$ ]] && disk_mb=$(( v / 1048576 ))
+        if [ -r "${sys}/mm_stat" ] && read -r line < "${sys}/mm_stat"; then
+            read -ra f <<< "$line"
+            orig="${f[0]:-0}"; compr="${f[1]:-0}"
+            [[ "$orig" =~ ^[0-9]+$ ]] || orig=0
+            [[ "$compr" =~ ^[0-9]+$ ]] || compr=0
+            if [ "$compr" -gt 0 ]; then
+                local r10=$(( orig * 10 / compr ))
+                t "сжатие" "ratio"; ratio=" · ${REPLY_T} $(( r10 / 10 )).$(( r10 % 10 ))×"
+            fi
+        fi
+        val="$(fmt_size_mb "$disk_mb")"
+        [ -n "$REPLY_ZRAM_PCT" ] && val="${val} (${REPLY_ZRAM_PCT}% RAM)"
+        t "занято" "used"
+        val="${val} · ${REPLY_ZRAM_CUR_ALGO:-?} · ${REPLY_T} $(fmt_size_mb $(( orig / 1048576 )))${ratio}"
+        [ "$ZRAM_PRIO" != 100 ] && { t "приоритет" "priority"; val="${val} · ${REPLY_T} ${ZRAM_PRIO}"; }
+        _mem_row "$lbl" "$val"
+    else
+        t "○ выключен" "○ off"; _mem_row "$lbl" "${DIM}${REPLY_T}${NC}"
+    fi
+    t "своп-файл" "swap file"; lbl="$REPLY_T"
+    if [ -n "$REPLY_SWF_PATH" ]; then
+        t "приоритет" "priority"; val="${REPLY_SWF_PATH} · $(fmt_size_mb "$REPLY_SWF_MB") · ${REPLY_T} ${REPLY_SWF_PRIO}"
+        t "занято" "used"; val="${val} · ${REPLY_T} $(fmt_size_mb "$REPLY_SWF_USED_MB")"
+        _mem_row "$lbl" "$val"
+    else
+        t "○ нет" "○ none"; _mem_row "$lbl" "${DIM}${REPLY_T}${NC}"
+    fi
+    if [ -n "$REPLY_SWF_PART" ]; then
+        t "раздел" "partition"; lbl="$REPLY_T"
+        t "размер разделов usfc не меняет" "usfc does not resize partitions"
+        _mem_row "$lbl" "${REPLY_SWF_PART} ${DIM}(${REPLY_T})${NC}"
+    fi
+    local sw vfs
+    sw="$(cat "${USFC_PROC_VM}"/swappiness 2>/dev/null || echo '?')"
+    vfs="$(cat "${USFC_PROC_VM}"/vfs_cache_pressure 2>/dev/null || echo '?')"
+    _mem_row "swappiness" "${BOLD}${sw}${NC} ${DIM}(vfs_cache_pressure ${vfs})${NC}"
+    if systemctl is-active earlyoom >/dev/null 2>&1; then t "✓ работает" "✓ running"; val="${GREEN}${REPLY_T}${NC}"
+    else t "○ выключен" "○ off"; val="${DIM}${REPLY_T}${NC}"; fi
+    _mem_row "earlyoom" "$val"
+}
+
+# zram_algo_note <алгоритм> → REPLY_T: чем он хорош, одной строкой
+zram_algo_note() {
+    case "$1" in
+        lz4)     t "самый быстрый, сжатие ~2–2.5× — хороший выбор по умолчанию" "fastest, ~2–2.5× compression — a good default" ;;
+        zstd)    t "сжимает сильнее (~3×), немного больше нагрузка на CPU — выгоден при малой RAM" "compresses harder (~3×) at a bit more CPU — pays off when RAM is small" ;;
+        lzo-rle) t "заводской у ядра, по скорости и сжатию близок к lz4" "the kernel default, close to lz4 in speed and ratio" ;;
+        lz4hc)   t "сжимает медленнее, распаковывает так же быстро, сжатие чуть лучше lz4" "slower to compress, just as fast to decompress, slightly better ratio than lz4" ;;
+        lzo)     t "старый вариант, без особой причины не нужен" "the old one, no reason to pick it without a specific need" ;;
+        *)       REPLY_T='' ;;
+    esac
+}
+
+# zram_reconfigure <процент> <алгоритм> — перезапустить zram с новыми параметрами
+zram_reconfigure() {
+    zram_swapoff_fits || return 1
+    if zram_configure "$1" "$2"; then
+        log_success_t "zram перенастроен (${1}% RAM, ${REPLY_ZRAM_ALGO})" \
+"zram reconfigured (${1}% of RAM, ${REPLY_ZRAM_ALGO})"
+        return 0
+    fi
+    zram_report_start_failure
+    return 1
+}
+
+# zram_current_algo → REPLY_ZRAM_ALGO: что сейчас в ядре, иначе в конфиге, иначе lz4
+zram_current_algo() {
+    local a=''
+    zram_kernel_algos && a="$REPLY_ZRAM_CUR_ALGO"
+    if ! zram_algo_known "$a"; then zram_read_conf; a="$REPLY_ZRAM_CONF_ALGO"; fi
+    zram_algo_known "$a" || a=lz4
+    REPLY_ZRAM_ALGO="$a"
+}
+
+# zram_enable_now — включить zram с нуля (с экрана, когда он выключен)
+zram_enable_now() {
+    zram_ensure_module || return 1
+    zram_default_pct; zram_default_algo
+    local pct algo="$REPLY_ZRAM_ALGO"
+    pct="$(zram_ask_percent "$REPLY_ZRAM_PCT_DEF")"
+    if zram_configure "$pct" "$algo"; then
+        log_success_t "zram включён (${pct}% RAM, ${REPLY_ZRAM_ALGO})" "zram enabled (${pct}% of RAM, ${REPLY_ZRAM_ALGO})"
+        return 0
+    fi
+    zram_report_start_failure
+    return 1
+}
+
+mem_action_zram_size() {
+    read_swap_state
+    if [ "$ZRAM_ACTIVE" != true ]; then
+        log_info_t "zram сейчас выключен" "zram is off right now"
+        ask_yn_t "Включить zram?" "Enable zram?" Y && zram_enable_now
+        return 0
+    fi
+    zram_read_conf; zram_current_algo
+    local algo="$REPLY_ZRAM_ALGO" pct
+    log_info_t "Сколько RAM zram может занять под сжатые страницы. Реально он съедает в 2–3 раза меньше: 75% RAM данных — это ~30% RAM памяти" \
+"How much RAM zram may hold as compressed pages. It actually uses 2–3× less: 75% of RAM worth of data takes ~30% of RAM"
+    pct="$(zram_ask_percent "${REPLY_ZRAM_PCT:-75}")"
+    if [ "$pct" = "${REPLY_ZRAM_PCT:-}" ]; then
+        log_info_t "Размер не изменился" "Size unchanged"
+        return 0
+    fi
+    zram_reconfigure "$pct" "$algo"
+}
+
+mem_action_zram_algo() {
+    read_swap_state
+    local avail='' a i=0 def='' cur='' choice opts=()
+    zram_kernel_algos && { avail="$REPLY_ZRAM_ALGOS"; cur="$REPLY_ZRAM_CUR_ALGO"; }
+    [ -n "$avail" ] || avail='lz4 zstd lzo-rle'
+    for a in $ZRAM_ALGOS_KNOWN; do
+        case " $avail " in *" $a "*) opts+=("$a") ;; esac
+    done
+    if [ "${#opts[@]}" -eq 0 ]; then
+        log_warn_t "Ядро не предлагает ни одного известного usfc алгоритма (${avail})" \
+"The kernel offers none of the algorithms usfc knows (${avail})"
+        return 1
+    fi
+    echo ""
+    log_info_t "Алгоритм сжатия zram. Чем сильнее жмёт, тем больше влезает, но тем больше работы процессору:" \
+"zram compression algorithm. The harder it compresses, the more fits, and the more CPU it costs:"
+    for a in "${opts[@]}"; do
+        i=$((i + 1))
+        zram_algo_note "$a"
+        local mark=''
+        [ "$a" = "$cur" ] && { t "  ← сейчас" "  ← current"; mark="${GREEN}${REPLY_T}${NC}"; }
+        printf '    %b%d)%b %-8s %b%s%b%b\n' "$BOLD" "$i" "$NC" "$a" "$DIM" "$REPLY_T" "$NC" "$mark"
+        [ "$a" = "$cur" ] && def="$i"
+    done
+    [ -n "$def" ] || def=1
+    ask_text_t "Номер или имя (Enter — оставить)" "Number or name (Enter — keep)" ""
+    choice="${REPLY_TEXT,,}"
+    [ -z "$choice" ] && return 0
+    if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "${#opts[@]}" ]; then
+        choice="${opts[$((choice - 1))]}"
+    fi
+    case " ${opts[*]} " in
+        *" $choice "*) ;;
+        *) log_warn_t "Нет такого варианта: «${REPLY_TEXT}»" "No such option: \"${REPLY_TEXT}\""; return 1 ;;
+    esac
+    if [ "$choice" = "$cur" ]; then
+        log_info_t "Уже ${cur} — ничего не меняю" "Already ${cur} — changing nothing"
+        return 0
+    fi
+    if [ "$ZRAM_ACTIVE" != true ]; then
+        # zram выключен — алгоритм запомнится и включится вместе с ним
+        ZRAM_ALGO_BULK="$choice" zram_enable_now
+        return $?
+    fi
+    zram_read_conf
+    zram_reconfigure "${REPLY_ZRAM_PCT:-75}" "$choice"
+}
+
+mem_action_swapfile() {
+    read_swap_state; zram_find_swapfile
+    local new_mb
+    if [ -z "$REPLY_SWF_PATH" ]; then
+        if [ -n "$REPLY_SWF_PART" ]; then
+            log_info_t "Своп на разделе ${REPLY_SWF_PART} — его размер usfc не меняет. Можно добавить swap-файл рядом" \
+"Swap lives on partition ${REPLY_SWF_PART} — usfc does not resize it. A swap file can be added next to it"
+        fi
+        local sug; sug="$(suggest_swap_mb)"
+        ask_yn_t "Создать /swapfile (${sug} МБ, приоритет 10)?" "Create /swapfile (${sug} MB, priority 10)?" Y || return 0
+        new_mb="$(ask_value_t "Размер swap-файла, МБ?" "Swap file size, MB?" "$sug")"
+        if [ "$new_mb" -lt 64 ]; then
+            log_error_t "Слишком мало (${new_mb} МБ) — swap-файл не создаю" "Too small (${new_mb} MB) — not creating a swap file"
+            return 1
+        fi
+        if create_swapfile /swapfile "$new_mb" && swap_set_pri /swapfile 10; then
+            log_success_t "swapfile создан (${new_mb} МБ, приоритет 10)" "swapfile created (${new_mb} MB, priority 10)"
+            return 0
+        fi
+        log_error_t "Не удалось создать /swapfile на ${new_mb} МБ — подробности выше" \
+"Could not create a ${new_mb} MB /swapfile — details above"
+        return 1
+    fi
+    local sug; sug="$(suggest_swap_mb "$REPLY_SWF_MB")"
+    log_info_t "${REPLY_SWF_PATH}: сейчас ${REPLY_SWF_MB} МБ, занято ${REPLY_SWF_USED_MB} МБ. Рекомендуется ${sug} МБ ${DIM}(min(RAM, свободно/4), 512–4096)${NC}" \
+"${REPLY_SWF_PATH}: now ${REPLY_SWF_MB} MB, ${REPLY_SWF_USED_MB} MB used. Recommended ${sug} MB ${DIM}(min(RAM, free/4), 512–4096)${NC}"
+    new_mb="$(ask_value_t "Новый размер, МБ (Enter — ${REPLY_SWF_MB}, оставить)" "New size, MB (Enter — ${REPLY_SWF_MB}, keep)" "$REPLY_SWF_MB")"
+    if [ "$new_mb" = "$REPLY_SWF_MB" ]; then
+        log_info_t "Размер не изменился" "Size unchanged"
+        return 0
+    fi
+    if [ "$new_mb" -lt 64 ]; then
+        log_error_t "Слишком мало (${new_mb} МБ) — размер не меняю" "Too small (${new_mb} MB) — leaving the size alone"
+        return 1
+    fi
+    resize_swapfile "$REPLY_SWF_PATH" "$new_mb" "$REPLY_SWF_MB" "$REPLY_SWF_USED_MB"
+}
+
+mem_action_swappiness() {
+    local cur choice vfs
+    cur="$(cat "${USFC_PROC_VM}"/swappiness 2>/dev/null || echo '?')"
+    zram_sysctl_target; vfs="$REPLY_VFS_TARGET"
+    echo ""
+    log_info_t "${BOLD}swappiness${NC} (0–200) — насколько охотно ядро выносит редко используемую память программ в своп, вместо того чтобы выбрасывать файловый кэш." \
+"${BOLD}swappiness${NC} (0–200) — how eagerly the kernel moves rarely used program memory to swap instead of dropping the file cache."
+    log_info_t "Меньше — программы дольше держатся в RAM; больше — своп используется активнее. С zram своп — это та же RAM, только сжатая, поэтому высокие значения выгодны." \
+"Lower keeps programs in RAM longer; higher uses swap more readily. With zram, swap is just compressed RAM, so higher values pay off."
+    t "  ← сейчас" "  ← current"; local now_mark="${GREEN}${REPLY_T}${NC}" m
+    local presets=(10 60 80 150) i
+    for i in 0 1 2 3; do
+        case "$i" in
+            0) t "почти не свопить: своп только на диске, базы данных" "barely swap: disk-only swap, databases" ;;
+            1) t "заводское значение ядра" "the kernel default" ;;
+            2) t "рекомендуется с zram" "recommended with zram" ;;
+            3) t "мало RAM (до 1–2 ГБ): активно жать в zram" "low RAM (up to 1–2 GB): lean hard on zram" ;;
+        esac
+        m=''; [ "${presets[$i]}" = "$cur" ] && m="$now_mark"
+        printf '    %b%d)%b %-4s %b%s%b%b\n' "$BOLD" "$((i + 1))" "$NC" "${presets[$i]}" "$DIM" "$REPLY_T" "$NC" "$m"
+    done
+    ask_text_t "Номер 1–4, своё число 0–200 или Enter — оставить ${cur}" "Number 1–4, your own value 0–200, or Enter — keep ${cur}" ""
+    choice="$REPLY_TEXT"
+    [ -z "$choice" ] && return 0
+    case "$choice" in
+        1|2|3|4) choice="${presets[$((choice - 1))]}" ;;
+        *) if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$((10#$choice))" -gt 200 ]; then
+               log_warn_t "Нужно число от 0 до 200, а не «${choice}»" "Expected a number from 0 to 200, not \"${choice}\""
+               return 1
+           fi
+           choice="$((10#$choice))" ;;
+    esac
+    if [ "$choice" = "$cur" ] && [ -f "$ZRAM_SYSCTL_CONF" ]; then
+        log_info_t "Уже ${cur} — ничего не меняю" "Already ${cur} — changing nothing"
+        return 0
+    fi
+    zram_write_sysctl "$choice" "$vfs"
+}
+
+mem_action_earlyoom() {
+    if systemctl is-active earlyoom >/dev/null 2>&1; then
+        log_info_t "earlyoom убивает самый прожорливый процесс раньше, чем сервер намертво зависнет от нехватки памяти" \
+"earlyoom kills the hungriest process before the server freezes solid from lack of memory"
+        # bulk-ok: экран «Память» бывает только в одиночном выборе из меню
+        if ask_yn_t "Выключить earlyoom?" "Turn earlyoom off?" N; then
+            systemctl disable --now earlyoom >/dev/null 2>&1
+            log_success_t "earlyoom выключен" "earlyoom turned off"
+        fi
+    elif ask_yn_t "Установить и включить earlyoom (защита от зависания при нехватке памяти)?" "Install and enable earlyoom (keeps the box alive when memory runs out)?" Y; then
+        if ensure_pkg "earlyoom" earlyoom; then
+            systemctl enable --now earlyoom >/dev/null
+            log_success_t "earlyoom включён" "earlyoom enabled"
+        fi
+        refresh_pkg_cache
+    fi
+}
+
+manage_zram() {
+    local choice
+    while :; do
+        read_swap_state
+        echo ""
+        t "Память" "Memory"; echo -e "  ${CYAN}${BOLD}${REPLY_T}${NC}"
+        zram_mem_summary
+        echo ""
+        log_info_t "1) размер zram   2) алгоритм сжатия   3) размер swap-файла" \
+"1) zram size   2) compression algorithm   3) swap file size"
+        if [ "$ZRAM_ACTIVE" = true ]; then
+            log_info_t "4) swappiness    5) earlyoom          6) выключить zram" \
+"4) swappiness  5) earlyoom              6) turn zram off"
+        else
+            log_info_t "4) swappiness    5) earlyoom" \
+"4) swappiness  5) earlyoom"
+        fi
+        ask_text_t "Действие (Enter — назад)" "Action (Enter — back)" ""
+        choice="$REPLY_TEXT"
+        case "$choice" in
+            '') return 0 ;;
+            1) mem_action_zram_size ;;
+            2) mem_action_zram_algo ;;
+            3) mem_action_swapfile ;;
+            4) mem_action_swappiness ;;
+            5) mem_action_earlyoom ;;
+            6) if [ "$ZRAM_ACTIVE" = true ]; then disable_zram
+               else log_warn_t "Нет такого действия: «${choice}»" "No such action: \"${choice}\""; fi ;;
+            *) log_warn_t "Нет такого действия: «${choice}»" "No such action: \"${choice}\"" ;;
+        esac
+        invalidate_statuses 2>/dev/null
+    done
 }

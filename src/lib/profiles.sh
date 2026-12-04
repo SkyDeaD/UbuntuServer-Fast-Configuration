@@ -127,8 +127,9 @@ USFC_ANSWER_KEYS=(   # i18n-ok: английская пара — последн
     "SWAP_MB|SWAP_BULK_MB|int|--swap|zram|размер резервного swap-файла, МБ|backup swap file size, MB"
     "ZRAM_PERCENT|ZRAM_BULK_PERCENT|pct|--zram|zram|размер zram, % от RAM|zram size, % of RAM"
     "ZRAM_RECONF|ZRAM_RECONF_BULK|yn|--zram-reconfigure|zram|перенастроить zram, настроенный вручную|reconfigure a hand-tuned zram"
-    "ZRAM_ALGO|ZRAM_ALGO_BULK|algo|--zram-algo|zram|алгоритм сжатия zram: lz4 или zstd|zram compression algorithm: lz4 or zstd"
+    "ZRAM_ALGO|ZRAM_ALGO_BULK|algo|--zram-algo|zram|алгоритм сжатия zram: lz4, zstd, lzo-rle, lz4hc|zram compression algorithm: lz4, zstd, lzo-rle, lz4hc"
     "SYSCTL|SYSCTL_BULK|yn|--sysctl|zram|swappiness=80, vfs_cache_pressure=50|swappiness=80, vfs_cache_pressure=50"
+    "SWAPPINESS|SWAPPINESS_BULK|swappiness|--swappiness|zram|vm.swappiness 0..200 вместо рекомендованных 80|vm.swappiness 0..200 instead of the recommended 80"
     "NGINX_AUTOSTART|NGINX_AUTOSTART|yn|--nginx-autostart|nginx|запустить nginx и включить автозапуск|start nginx and enable autostart"
     "DOCKER_AUTOSTART|DOCKER_AUTOSTART|yn|--docker-autostart|docker|запустить Docker и включить автозапуск|start Docker and enable autostart"
     "DOCKER_RESTART|DOCKER_RESTART_BULK|yn|--docker-restart|dockerlog|перезапустить Docker под лимит логов (перезапустит контейнеры)|restart Docker for the log limit (restarts containers)"
@@ -231,7 +232,8 @@ answer_normalize() {
             esac ;;
         int) [[ "$v" =~ ^[0-9]+$ ]] || return 1; REPLY_ANS="$((10#$v))" ;;
         pct) [[ "$v" =~ ^[0-9]+$ ]] && [ "$((10#$v))" -ge 1 ] && [ "$((10#$v))" -le 400 ] || return 1; REPLY_ANS="$((10#$v))" ;;
-        algo) case "${v,,}" in lz4|zstd) REPLY_ANS="${v,,}" ;; *) return 1 ;; esac ;;
+        algo) case "${v,,}" in lz4|zstd|lzo-rle|lz4hc|lzo) REPLY_ANS="${v,,}" ;; *) return 1 ;; esac ;;
+        swappiness) [[ "$v" =~ ^[0-9]+$ ]] && [ "$((10#$v))" -le 200 ] || return 1; REPLY_ANS="$((10#$v))" ;;
         iplist)
             local _norm="${v//,/ }"
             _norm="${_norm#"${_norm%%[![:space:]]*}"}"
@@ -286,7 +288,8 @@ answer_set() {
             time) t "${key}: ожидается время ЧЧ:ММ (04:00) или off, а не «${val}»" "${key}: expected a time HH:MM (04:00) or off, not \"${val}\"" ;;
             chat) t "${key}: ожидается chat_id (123456, -100…) или @канал, а не «${val}»" "${key}: expected a chat_id (123456, -100…) or @channel, not \"${val}\"" ;;
             events) t "${key}: ожидается список из ssh, ban, reboot, а не «${val}»" "${key}: expected a list of ssh, ban, reboot, not \"${val}\"" ;;
-            algo)   t "${key}: ожидается lz4 или zstd, а не «${val}»" "${key}: expected lz4 or zstd, not \"${val}\"" ;;
+            algo)   t "${key}: ожидается lz4, zstd, lzo-rle, lz4hc или lzo, а не «${val}»" "${key}: expected lz4, zstd, lzo-rle, lz4hc or lzo, not \"${val}\"" ;;
+            swappiness) t "${key}: ожидается число 0..200, а не «${val}»" "${key}: expected a number 0..200, not \"${val}\"" ;;
             iplist) t "${key}: ожидается список IP или префиксов (1.2.3.4, 10.0.0.), а не «${val}»" "${key}: expected a list of IPs or prefixes (1.2.3.4, 10.0.0.), not \"${val}\"" ;;
             sshkey) t "${key}: ожидается публичный SSH-ключ или gh:<user> / gl:<user>" "${key}: expected an SSH public key or gh:<user> / gl:<user>" ;;
             *)   t "${key}: пустое значение" "${key}: empty value" ;;
@@ -427,7 +430,7 @@ _item_has_new_answers() {
         docker)       [ "$LAZYDOCKER_BULK" = Y ] || [ -n "$DOCKER_AUTOSTART" ] ;;
         dockerlog)    [ -n "$DOCKER_RESTART_BULK" ] ;;
         certbot)      [ -n "${CERTBOT_CF_BULK}${CF_TOKEN_BULK}${CERTBOT_TLS_BULK}" ] ;;
-        zram)         [ "$ZRAM_RECONF_BULK" = Y ] || [ -n "${SWAP_BULK_MB}${ZRAM_BULK_PERCENT}${ZRAM_ALGO_BULK}${SYSCTL_BULK}" ] ;;
+        zram)         [ "$ZRAM_RECONF_BULK" = Y ] || [ -n "${SWAP_BULK_MB}${ZRAM_BULK_PERCENT}${ZRAM_ALGO_BULK}${SYSCTL_BULK}${SWAPPINESS_BULK}" ] ;;
         *)            return 1 ;;
     esac
 }
