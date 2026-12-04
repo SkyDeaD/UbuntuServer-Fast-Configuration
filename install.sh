@@ -217,6 +217,10 @@ wrap_dim() {
 fetch_summary() {
     local total=$# rel name kb tenth word lbl_core lbl_items pad grn='' nc=''
     local core=() items=()
+    # Выравнивание считает ${#s}: под пустой локалью (curl | sudo bash на голой VPS)
+    # это байты, и «ядро:»/«пункты:» разъезжаются. Локально, на время функции
+    # (wrap_dim видит её по динамической области), берём C.UTF-8, как setup.sh
+    if locale -a 2>/dev/null | grep -iE '^C\.utf-?8$' >/dev/null; then local LC_ALL=C.UTF-8; fi
     [ -n "$NC" ] && { grn=$'\033[32m'; nc="$NC"; }
     kb=$(( (FETCH_BYTES + 512) / 1024 ))
     tenth=$(( FETCH_MS / 1000 )).$(( FETCH_MS % 1000 / 100 ))
