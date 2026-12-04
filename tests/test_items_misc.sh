@@ -542,6 +542,34 @@ zram_sysctl_target
 SWAPPINESS_BULK=150
 zram_sysctl_target
 [ "$REPLY_SW_TARGET" = 150 ] && ok "zram_sysctl_target: --swappiness сильнее файла" || bad "флаг: $REPLY_SW_TARGET"
+
+# Ревью 5.4: без PERCENT в конфиге (SIZE= руками) «оставить» брало 75% и
+# перезапускало zram. Текущий процент — по факту, disksize / MemTotal
+ZRAMSWAP_CONF="$TMP/zramswap.size"
+printf 'SIZE=1024\n' > "$ZRAMSWAP_CONF"
+printf '%s\n' $(( 1024 * 1024 * 1024 )) > "$USFC_SYSFS/block/zram0/disksize"
+USFC_PROC_MEMINFO="$TMP/meminfo"
+printf 'MemTotal:        2097152 kB\nMemFree:  1000 kB\n' > "$USFC_PROC_MEMINFO"
+zram_current_pct
+[ "$REPLY_ZRAM_PCT_CUR" = 50 ] && ok "zram_current_pct: без PERCENT — по disksize (1 ГБ из 2 ГБ = 50%)" || bad "по факту: $REPLY_ZRAM_PCT_CUR"
+zram_default_pct
+[ "$REPLY_ZRAM_PCT_DEF" = 50 ] && ok "zram_default_pct: без PERCENT — текущий размер, а не 75" || bad "default без PERCENT: $REPLY_ZRAM_PCT_DEF"
+printf 'PERCENT=60\n' > "$ZRAMSWAP_CONF"
+zram_current_pct
+[ "$REPLY_ZRAM_PCT_CUR" = 60 ] && ok "zram_current_pct: PERCENT из конфига важнее факта" || bad "из конфига: $REPLY_ZRAM_PCT_CUR"
+rm -f "$USFC_SYSFS/block/zram0/disksize"; printf 'SIZE=1024\n' > "$ZRAMSWAP_CONF"
+zram_current_pct
+[ "$REPLY_ZRAM_PCT_CUR" = 75 ] && ok "zram_current_pct: ни конфига, ни устройства — 75" || bad "пусто: $REPLY_ZRAM_PCT_CUR"
+unset USFC_PROC_MEMINFO
+
+# Ревью 5.4: экран и export брали ПЕРВЫЙ swap-файл, а apply_zram меняет
+# ПОСЛЕДНИЙ своп — при двух файлах выгрузка и применение расходились
+saved_sw="$(declare -f swapon 2>/dev/null || true)"
+swapon() { printf '%s file 1G 0B -2\n%s partition 4G 0B -3\n%s file 2G 0B 10\n' "$TMP/swA" /dev/vda3 "$TMP/swB"; }
+zram_find_swapfile
+[ "$REPLY_SWF_PATH|$REPLY_SWF_PART" = "$TMP/swB|/dev/vda3" ] \
+    && ok "zram_find_swapfile: последний swap-файл, как у apply_zram; раздел замечен" || bad "find_swapfile: $REPLY_SWF_PATH|$REPLY_SWF_PART"
+unset -f swapon; [ -n "$saved_sw" ] && eval "$saved_sw"
 # shellcheck disable=SC2034
 SWAPPINESS_BULK=''
 

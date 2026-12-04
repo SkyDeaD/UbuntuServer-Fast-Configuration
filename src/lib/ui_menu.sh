@@ -260,7 +260,7 @@ preview_item() {
     show_header
     log_info_t "Предпросмотр: показываю, что было бы сделано, и ничего не меняю" \
 "Preview: showing what would be done, changing nothing"
-    ( USFC_DRY_RUN=true; dry_run_enable >/dev/null; process_item "$idx" )
+    ( USFC_DRY_RUN=true; USFC_PREVIEW=true; dry_run_enable >/dev/null; process_item "$idx" )
     # Пункт мог читать состояние системы на лету — кэшу статусов больше не верим
     invalidate_statuses
     reset_bulk_answers
@@ -296,10 +296,18 @@ process_item() {
     # тот же отсев, что в filter_pending, иначе прогон ВЫКЛЮЧИЛ бы пункт
     local mode=apply
     if item_supports_manage "$id" && [ "$BULK_MODE" != true ] \
-       && ! _item_has_new_answers "$id" && "manage_ready_${id}"; then
+       && ! _item_has_new_answers "$id" && item_applied "$id"; then
         # Свой экран управления (zram → «Память»): там и размеры, и
-        # выключение — одним из действий, а не ответом «нет» на вопрос
-        mode=manage
+        # выключение — одним из действий, а не ответом «нет» на вопрос.
+        # Только у НАСТРОЕННОГО пункта: «частично» (чужой своп, приоритет
+        # не в fstab) чинит полный apply_<id>, экран этого не умеет.
+        # В предпросмотре (V) интерактивный экран показывать нечего —
+        # показываем полный прогон apply_<id>, а не выключение
+        if [ "${USFC_PREVIEW:-}" = true ]; then
+            mode=apply
+        elif "manage_ready_${id}"; then
+            mode=manage
+        fi
     elif item_supports_disable "$id" && item_applied "$id" \
        && ! _item_has_new_answers "$id"; then
         mode=disable

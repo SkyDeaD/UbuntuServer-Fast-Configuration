@@ -161,7 +161,7 @@ fetch_many() {
             printf '\r\033[K  %s↓%s [%d/%d] %s  %d %s' "$DIM" "$NC" "$n" "$total" "$shown" \
                 "$(( (size + 512) / 1024 ))" "$unit"
         fi
-    done < <(curl -fsSL --parallel --parallel-max 8 --remove-on-error \
+    done < <(curl -fsSL --no-progress-meter --parallel --parallel-max 8 --remove-on-error \
         --retry 3 --retry-delay 2 --max-time 30 \
         -w '%{stderr}%{exitcode} %{size_download} %{filename_effective}\n' "${args[@]}" 2>&1 >/dev/null)
     $tty && [ "$n" -gt 0 ] && printf '\r\033[K'

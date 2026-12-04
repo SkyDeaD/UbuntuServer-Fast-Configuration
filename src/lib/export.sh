@@ -22,7 +22,8 @@ export_answer() {
     REPLY_EXPORT=''
     case "$1" in
         SWAP_MB)
-            # Первый своп-файл, а не только /swapfile: у образов бывает /swap.img
+            # Не только /swapfile: у образов бывает /swap.img. Тот же файл,
+            # что меняет apply_zram (последний в swapon), см. zram_find_swapfile
             zram_find_swapfile
             [ -n "$REPLY_SWF_PATH" ] || return 1
             REPLY_EXPORT="$REPLY_SWF_MB" ;;

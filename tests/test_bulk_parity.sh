@@ -103,6 +103,7 @@ echo "меню: повторный выбор настроенного пунк�
 # process_item на применённом ⇄-пункте: у перенастраиваемого сначала
 # выбор «1 — настроить заново / 2 — выключить / Enter — назад», у остальных —
 # сразу disable_<id>. До 5.4 был вопрос да/нет, и «нет» выключало пункт
+TMP_PI="$(mktemp)"
 saved_pi="$(declare -f item_applied ask_yn_t ask_text_t apply_unattended disable_unattended apply_bbr disable_bbr manage_zram manage_ready_zram apply_zram disable_zram)"
 ran=""
 item_applied() { return 0; }
@@ -145,8 +146,22 @@ manage_ready_zram() { return 1; }
 item_applied() { return 1; }
 ran=""; process_item "$zr_n" >/dev/null 2>&1
 [ "$ran" = apply ] && ok "zram: на голой машине — обычная настройка" || bad "zram без zram и свопа: ${ran}"
+# Ревью 5.4: «частично» (чужой своп работает, приоритет не в fstab) — экран
+# это не чинит, нужен полный apply_zram, хотя своп есть
 manage_ready_zram() { return 0; }
+ran=""; process_item "$zr_n" >/dev/null 2>&1
+[ "$ran" = apply ] && ok "zram: «частично» со свопом — полная настройка, не экран" || bad "zram частично: ${ran}"
 item_applied() { return 0; }
+# Предпросмотр (V): интерактивный экран под dry-run не показываем
+ran=""
+# shellcheck disable=SC2034  # читается process_item
+( USFC_PREVIEW=true; process_item "$zr_n" >/dev/null 2>&1; echo "$ran" > "$TMP_PI" )
+[ "$(cat "$TMP_PI")" = apply ] && ok "zram: предпросмотр — apply, а не экран «Память»" || bad "zram в предпросмотре: $(cat "$TMP_PI")"
+# Неудачное действие на экране — итог «ошибка», а не «готово»
+manage_zram() { ran="manage"; return 1; }
+process_item "$zr_n" >/dev/null 2>&1; rc=$?
+[ "$rc" -ne 0 ] && ok "zram: сбой действия на экране — код ошибки наружу" || bad "zram: сбой экрана потерян"
+manage_zram() { ran="manage"; }
 # shellcheck disable=SC2034
 BULK_MODE=true
 ran=""; process_item "$zr_n" >/dev/null 2>&1
@@ -158,6 +173,7 @@ ran=""; process_item "$zr_n" >/dev/null 2>&1
 # shellcheck disable=SC2034
 SWAPPINESS_BULK=''
 eval "$saved_pi"
+rm -f "$TMP_PI"
 # shellcheck disable=SC2034
 BULK_MODE=true
 

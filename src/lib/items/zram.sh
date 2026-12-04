@@ -387,11 +387,12 @@ zram_default_algo() {
     REPLY_ZRAM_ALGO="$a"
 }
 
-# zram_default_pct → REPLY_ZRAM_PCT_DEF: флаг/файл ответов, конфиг, 75
+# zram_default_pct → REPLY_ZRAM_PCT_DEF: флаг/файл ответов, затем текущий
+# размер (конфиг или фактический disksize, см. zram_current_pct), затем 75
 REPLY_ZRAM_PCT_DEF=75
 zram_default_pct() {
     local p="${ZRAM_BULK_PERCENT:-}"
-    if [ -z "$p" ]; then zram_read_conf; p="$REPLY_ZRAM_PCT"; fi
+    if [ -z "$p" ]; then zram_current_pct; p="$REPLY_ZRAM_PCT_CUR"; fi
     [[ "$p" =~ ^[0-9]+$ ]] && [ "$((10#$p))" -ge 1 ] && [ "$((10#$p))" -le 400 ] || p=75
     REPLY_ZRAM_PCT_DEF="$((10#$p))"
 }
@@ -627,6 +628,12 @@ apply_zram() {
             local cur_algo='' want_reconf=false
             zram_kernel_algos && cur_algo="$REPLY_ZRAM_CUR_ALGO"
             zram_read_conf
+            # Сравниваем с тем, что ядро реально примет: флаг с алгоритмом,
+            # которого ядро не знает, всё равно кончится lz4 — и без этого
+            # zram перезапускался бы на каждом прогоне впустую
+            if [ -n "${ZRAM_ALGO_BULK:-}" ] && [ -n "$cur_algo" ]; then
+                zram_check_algo "$zram_algo"; zram_algo="$REPLY_ZRAM_ALGO"
+            fi
             if [ -n "${ZRAM_ALGO_BULK:-}" ] && [ -n "$cur_algo" ] && [ "$cur_algo" != "$zram_algo" ]; then
                 log_info_t "zram работает на ${cur_algo}, переключаю на ${zram_algo}" \
 "zram runs with ${cur_algo}, switching to ${zram_algo}"
@@ -872,23 +879,27 @@ zram_apply_sysctl() {
 # видят: process_item зовёт manage_zram только в одиночном выборе из меню.
 
 # manage_ready_zram — есть ли чем управлять: zram или любой своп уже работает.
-# Голая машина идёт обычным apply_zram — там нечего показывать
+# process_item спрашивает это только у настроенного пункта (item_applied):
+# «частично» и голая машина идут обычным apply_zram
 manage_ready_zram() {
     read_swap_state
     [ "$ZRAM_ACTIVE" = true ] || [ "$SWAP_ACTIVE" = true ]
 }
 
 # zram_find_swapfile → REPLY_SWF_PATH/REPLY_SWF_MB/REPLY_SWF_USED_MB/REPLY_SWF_PRIO —
-# первый своп-ФАЙЛ (read_swap_state считает основным последний своп любого
-# типа, а менять размер можно только у файла). REPLY_SWF_PART — раздел или
-# LVM, если он есть: о нём надо сказать, но трогать его нельзя
+# ПОСЛЕДНИЙ своп-файл в swapon, как SWAP_PATH у read_swap_state и apply_zram
+# (менять размер можно только у файла). Один и тот же файл и для экрана, и для
+# export SWAP_MB, и для повторного apply с --swap — иначе при двух файлах
+# выгрузка брала бы размер одного, а применение меняло бы другой.
+# REPLY_SWF_PART — раздел или LVM, если он есть: о нём надо сказать, но
+# трогать его нельзя
 REPLY_SWF_PATH=''; REPLY_SWF_MB=0; REPLY_SWF_USED_MB=0; REPLY_SWF_PRIO=''; REPLY_SWF_PART=''
 zram_find_swapfile() {
     REPLY_SWF_PATH=''; REPLY_SWF_MB=0; REPLY_SWF_USED_MB=0; REPLY_SWF_PRIO=''; REPLY_SWF_PART=''
     local n t s u p bytes
     while read -r n t s u p; do
         case "$n" in /dev/zram*) continue ;; esac
-        if [ "$t" = file ] && [ -z "$REPLY_SWF_PATH" ]; then
+        if [ "$t" = file ]; then
             REPLY_SWF_PATH="$n"; REPLY_SWF_PRIO="$p"
             REPLY_SWF_MB="$(human_to_mb "$s")"; REPLY_SWF_USED_MB="$(human_to_mb "$u")"
             bytes="$(stat -c %s "$n" 2>/dev/null)"
@@ -1007,6 +1018,29 @@ zram_enable_now() {
     return 1
 }
 
+# zram_current_pct → REPLY_ZRAM_PCT_CUR: текущий размер zram в % RAM. Из конфига,
+# а если там процента нет (SIZE= руками, конфиг генератора только в /usr/lib,
+# формула вроде min(ram / 2, 4096)) — по факту, disksize / MemTotal. Иначе
+# «Enter — оставить» подставлял бы 75, и zram молча перезапускался бы с другим
+# размером. USFC_SYSFS и USFC_PROC_MEMINFO — для тестов
+REPLY_ZRAM_PCT_CUR=75
+zram_current_pct() {
+    local ds mem_kb k v _
+    zram_read_conf
+    if [ -n "${REPLY_ZRAM_PCT:-}" ]; then REPLY_ZRAM_PCT_CUR="$REPLY_ZRAM_PCT"; return 0; fi
+    REPLY_ZRAM_PCT_CUR=75
+    ds="$(cat "${USFC_SYSFS}/block/zram0/disksize" 2>/dev/null)"
+    mem_kb=''
+    while read -r k v _; do
+        [ "$k" = "MemTotal:" ] && { mem_kb="$v"; break; }
+    done 2>/dev/null < "${USFC_PROC_MEMINFO:-/proc/meminfo}"
+    [[ "$ds" =~ ^[0-9]+$ ]] && [[ "$mem_kb" =~ ^[0-9]+$ ]] && [ "$ds" -gt 0 ] && [ "$mem_kb" -gt 0 ] || return 0
+    v=$(( (ds / 1024 * 100 + mem_kb / 2) / mem_kb ))
+    [ "$v" -lt 1 ] && v=1
+    [ "$v" -gt 400 ] && v=400
+    REPLY_ZRAM_PCT_CUR="$v"
+}
+
 mem_action_zram_size() {
     read_swap_state
     if [ "$ZRAM_ACTIVE" != true ]; then
@@ -1014,12 +1048,12 @@ mem_action_zram_size() {
         ask_yn_t "Включить zram?" "Enable zram?" Y && zram_enable_now
         return 0
     fi
-    zram_read_conf; zram_current_algo
+    zram_current_pct; zram_current_algo
     local algo="$REPLY_ZRAM_ALGO" pct
     log_info_t "Сколько RAM zram может занять под сжатые страницы. Реально он съедает в 2–3 раза меньше: 75% RAM данных — это ~30% RAM памяти" \
 "How much RAM zram may hold as compressed pages. It actually uses 2–3× less: 75% of RAM worth of data takes ~30% of RAM"
-    pct="$(zram_ask_percent "${REPLY_ZRAM_PCT:-75}")"
-    if [ "$pct" = "${REPLY_ZRAM_PCT:-}" ]; then
+    pct="$(zram_ask_percent "$REPLY_ZRAM_PCT_CUR")"
+    if [ "$pct" = "$REPLY_ZRAM_PCT_CUR" ]; then
         log_info_t "Размер не изменился" "Size unchanged"
         return 0
     fi
@@ -1037,7 +1071,7 @@ mem_action_zram_algo() {
     if [ "${#opts[@]}" -eq 0 ]; then
         log_warn_t "Ядро не предлагает ни одного известного usfc алгоритма (${avail})" \
 "The kernel offers none of the algorithms usfc knows (${avail})"
-        return 1
+        return 0
     fi
     echo ""
     log_info_t "Алгоритм сжатия zram. Чем сильнее жмёт, тем больше влезает, но тем больше работы процессору:" \
@@ -1059,7 +1093,7 @@ mem_action_zram_algo() {
     fi
     case " ${opts[*]} " in
         *" $choice "*) ;;
-        *) log_warn_t "Нет такого варианта: «${REPLY_TEXT}»" "No such option: \"${REPLY_TEXT}\""; return 1 ;;
+        *) log_warn_t "Нет такого варианта: «${REPLY_TEXT}»" "No such option: \"${REPLY_TEXT}\""; return 0 ;;
     esac
     if [ "$choice" = "$cur" ]; then
         log_info_t "Уже ${cur} — ничего не меняю" "Already ${cur} — changing nothing"
@@ -1070,8 +1104,9 @@ mem_action_zram_algo() {
         ZRAM_ALGO_BULK="$choice" zram_enable_now
         return $?
     fi
-    zram_read_conf
-    zram_reconfigure "${REPLY_ZRAM_PCT:-75}" "$choice"
+    # Размер — прежний: из конфига или по факту, а не молчаливые 75%
+    zram_current_pct
+    zram_reconfigure "$REPLY_ZRAM_PCT_CUR" "$choice"
 }
 
 mem_action_swapfile() {
@@ -1086,8 +1121,8 @@ mem_action_swapfile() {
         ask_yn_t "Создать /swapfile (${sug} МБ, приоритет 10)?" "Create /swapfile (${sug} MB, priority 10)?" Y || return 0
         new_mb="$(ask_value_t "Размер swap-файла, МБ?" "Swap file size, MB?" "$sug")"
         if [ "$new_mb" -lt 64 ]; then
-            log_error_t "Слишком мало (${new_mb} МБ) — swap-файл не создаю" "Too small (${new_mb} MB) — not creating a swap file"
-            return 1
+            log_warn_t "Слишком мало (${new_mb} МБ) — swap-файл не создаю" "Too small (${new_mb} MB) — not creating a swap file"
+            return 0
         fi
         if create_swapfile /swapfile "$new_mb" && swap_set_pri /swapfile 10; then
             log_success_t "swapfile создан (${new_mb} МБ, приоритет 10)" "swapfile created (${new_mb} MB, priority 10)"
@@ -1106,8 +1141,8 @@ mem_action_swapfile() {
         return 0
     fi
     if [ "$new_mb" -lt 64 ]; then
-        log_error_t "Слишком мало (${new_mb} МБ) — размер не меняю" "Too small (${new_mb} MB) — leaving the size alone"
-        return 1
+        log_warn_t "Слишком мало (${new_mb} МБ) — размер не меняю" "Too small (${new_mb} MB) — leaving the size alone"
+        return 0
     fi
     resize_swapfile "$REPLY_SWF_PATH" "$new_mb" "$REPLY_SWF_MB" "$REPLY_SWF_USED_MB"
 }
@@ -1131,19 +1166,18 @@ mem_action_swappiness() {
             3) t "мало RAM (до 1–2 ГБ): активно жать в zram" "low RAM (up to 1–2 GB): lean hard on zram" ;;
         esac
         m=''; [ "${presets[$i]}" = "$cur" ] && m="$now_mark"
-        printf '    %b%d)%b %-4s %b%s%b%b\n' "$BOLD" "$((i + 1))" "$NC" "${presets[$i]}" "$DIM" "$REPLY_T" "$NC" "$m"
+        printf '    %b%-4s%b %b%s%b%b\n' "$BOLD" "${presets[$i]}" "$NC" "$DIM" "$REPLY_T" "$NC" "$m"
     done
-    ask_text_t "Номер 1–4, своё число 0–200 или Enter — оставить ${cur}" "Number 1–4, your own value 0–200, or Enter — keep ${cur}" ""
+    # Вводится само значение, а не номер варианта: с номерами 1–4 нельзя было
+    # бы задать swappiness=1…4 (а 1 — частый выбор для баз данных)
+    ask_text_t "Значение 0–200 (Enter — оставить ${cur})" "Value 0–200 (Enter — keep ${cur})" ""
     choice="$REPLY_TEXT"
     [ -z "$choice" ] && return 0
-    case "$choice" in
-        1|2|3|4) choice="${presets[$((choice - 1))]}" ;;
-        *) if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$((10#$choice))" -gt 200 ]; then
-               log_warn_t "Нужно число от 0 до 200, а не «${choice}»" "Expected a number from 0 to 200, not \"${choice}\""
-               return 1
-           fi
-           choice="$((10#$choice))" ;;
-    esac
+    if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "${#choice}" -gt 3 ] || [ "$((10#$choice))" -gt 200 ]; then
+        log_warn_t "Нужно число от 0 до 200, а не «${choice}»" "Expected a number from 0 to 200, not \"${choice}\""
+        return 0
+    fi
+    choice="$((10#$choice))"
     if [ "$choice" = "$cur" ] && [ -f "$ZRAM_SYSCTL_CONF" ]; then
         log_info_t "Уже ${cur} — ничего не меняю" "Already ${cur} — changing nothing"
         return 0
@@ -1161,16 +1195,24 @@ mem_action_earlyoom() {
             log_success_t "earlyoom выключен" "earlyoom turned off"
         fi
     elif ask_yn_t "Установить и включить earlyoom (защита от зависания при нехватке памяти)?" "Install and enable earlyoom (keeps the box alive when memory runs out)?" Y; then
+        local rc=0
         if ensure_pkg "earlyoom" earlyoom; then
             systemctl enable --now earlyoom >/dev/null
             log_success_t "earlyoom включён" "earlyoom enabled"
+        else
+            rc=1
         fi
         refresh_pkg_cache
+        return "$rc"
     fi
+    return 0
 }
 
+# Код возврата: 1, если хоть одно действие за сеанс не удалось (тогда итог
+# в меню — «✗ ошибка» со ссылкой на лог, а не «✓ готово»). Неверный ввод —
+# не сбой: действия сами предупреждают и возвращают 0
 manage_zram() {
-    local choice acted=false
+    local choice acted=false failed=false
     while :; do
         read_swap_state
         echo ""
@@ -1192,13 +1234,15 @@ manage_zram() {
         choice="$REPLY_TEXT"
         [[ "$choice" =~ ^[1-6]$ ]] && acted=true
         case "$choice" in
-            '') [ "$acted" = true ] || ITEM_BACK=true; return 0 ;;
-            1) mem_action_zram_size ;;
-            2) mem_action_zram_algo ;;
-            3) mem_action_swapfile ;;
-            4) mem_action_swappiness ;;
-            5) mem_action_earlyoom ;;
-            6) if [ "$ZRAM_ACTIVE" = true ]; then disable_zram
+            '') [ "$acted" = true ] || ITEM_BACK=true
+                [ "$failed" = true ] && return 1
+                return 0 ;;
+            1) mem_action_zram_size  || failed=true ;;
+            2) mem_action_zram_algo  || failed=true ;;
+            3) mem_action_swapfile   || failed=true ;;
+            4) mem_action_swappiness || failed=true ;;
+            5) mem_action_earlyoom   || failed=true ;;
+            6) if [ "$ZRAM_ACTIVE" = true ]; then disable_zram || failed=true
                else log_warn_t "Нет такого действия: «${choice}»" "No such action: \"${choice}\""; fi ;;
             *) log_warn_t "Нет такого действия: «${choice}»" "No such action: \"${choice}\"" ;;
         esac
