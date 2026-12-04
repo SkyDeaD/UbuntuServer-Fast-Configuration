@@ -716,6 +716,28 @@ vm.swappiness=80
 vm.vfs_cache_pressure=50
 ```
 
+`vm.swappiness` (0–200) sets how eagerly the kernel moves rarely used program
+memory to swap instead of dropping the file cache. Lower keeps programs in
+RAM longer; higher uses swap more readily. The kernel default is 60. With
+zram, swap is just compressed RAM, so higher values pay off:
+
+| Value | When |
+|---|---|
+| 10 | disk-only swap, databases |
+| 60 | the kernel default |
+| 80 | recommended with zram |
+| 150 | low RAM (up to 1–2 GB): lean hard on zram |
+
+The zram compression algorithm is the `ALGO` key in `/etc/default/zramswap`
+(or `compression-algorithm` for the generator). What the kernel supports is
+in `cat /sys/block/zram0/comp_algorithm`; the current one is in square
+brackets. `lz4` is the fastest, about 2–2.5× compression; `zstd` gives about
+3× at a bit more CPU and pays off when RAM is small; `lzo-rle` is the kernel
+default and close to `lz4`.
+
+In the usfc menu all of this is changed on the Memory screen — pick the
+configured item again.
+
 ```bash
 sudo sysctl --system
 sudo apt install -y earlyoom

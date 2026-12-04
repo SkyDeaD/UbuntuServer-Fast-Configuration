@@ -138,7 +138,7 @@ usfc apply <что> [--dry-run] [--yes] [--config <файл|https://…>] [--set
   | `docker` | `--lazydocker`, `--docker-autostart`/`--no-docker-autostart` |
   | `dockerlog` | `--docker-restart`/`--no-docker-restart` |
   | `certbot` | `--certbot-cf`/`--no-certbot-cf`, `CF_TOKEN`, `--certbot-tls`/`--no-certbot-tls` |
-  | `zram` | `--zram-reconfigure`, `--swap`, `--zram`, `--zram-algo`, `--sysctl`/`--no-sysctl` |
+  | `zram` | `--zram-reconfigure`, `--swap`, `--zram`, `--zram-algo`, `--sysctl`/`--no-sysctl`, `--swappiness` |
 
 - **`newuser` без `--ssh-key` пропускается**: создание нового пользователя
   требует имя и пароль. Если передан `--ssh-key` (или `SSH_KEYS`), ключ
@@ -398,11 +398,12 @@ usfc help [команда]
 
 | Флаг | Ключ | Пункт | Значение | Что задаёт |
 |---|---|---|---|---|
-| `--swap` | `SWAP_MB` | zram | целое, МБ, от 64 | размер резервного swap-файла |
+| `--swap` | `SWAP_MB` | zram | целое, МБ, от 64 | размер резервного swap-файла. Уже существующий swap-файл пересоздаётся под это значение всегда, а не только при расхождении с рекомендацией больше 10% |
 | `--zram` | `ZRAM_PERCENT` | zram | 1..400 | размер zram, % от RAM |
 | `--zram-reconfigure`, `--no-zram-reconfigure` | `ZRAM_RECONF` | zram | да/нет | перенастроить zram, настроенный вручную |
-| `--zram-algo` | `ZRAM_ALGO` | zram | `lz4`, `zstd` | алгоритм сжатия zram (по умолчанию `lz4`) |
+| `--zram-algo` | `ZRAM_ALGO` | zram | `lz4`, `zstd`, `lzo-rle`, `lz4hc`, `lzo` | алгоритм сжатия zram. По умолчанию — уже записанный в конфиг, иначе `lz4`. Если ядро алгоритм не умеет, берётся `lz4` с предупреждением |
 | `--sysctl`, `--no-sysctl` | `SYSCTL` | zram | да/нет | `vm.swappiness=80`, `vm.vfs_cache_pressure=50` |
+| `--swappiness` | `SWAPPINESS` | zram | 0..200 | своё значение `vm.swappiness` вместо 80. Заданное число применяется без вопроса `--sysctl` |
 | `--nginx-autostart`, `--no-nginx-autostart` | `NGINX_AUTOSTART` | nginx | да/нет | запустить nginx и включить автозапуск |
 | `--docker-autostart`, `--no-docker-autostart` | `DOCKER_AUTOSTART` | docker | да/нет | запустить Docker и включить автозапуск |
 | `--lazydocker`, `--no-lazydocker` | `LAZYDOCKER` | docker | да/нет | поставить lazydocker |

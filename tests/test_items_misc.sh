@@ -476,5 +476,114 @@ rm -f "$TMP/gh-curl.args"
     || bad "повторный gh:octocat: rc=$rc count=$(grep -cxF -- "$KEY2" "$AK")"
 
 echo ""
+echo "zram 5.4: алгоритм из ядра и конфига, процент, swappiness"
+USFC_SYSFS="$TMP/sys"; mkdir -p "$USFC_SYSFS/block/zram0"
+printf 'lzo lzo-rle [lz4] lz4hc 842 zstd\n' > "$USFC_SYSFS/block/zram0/comp_algorithm"
+# глоб-ловушка: файл «l» в текущем каталоге не должен подменить «[lz4]»
+( cd "$TMP" && : > l && zram_kernel_algos && printf '%s|%s' "$REPLY_ZRAM_CUR_ALGO" "$REPLY_ZRAM_ALGOS" > "$TMP/ka" )
+[ "$(cat "$TMP/ka")" = "lz4|lzo lzo-rle lz4 lz4hc 842 zstd" ] \
+    && ok "zram_kernel_algos: текущий lz4 и весь список ядра" || bad "zram_kernel_algos: $(cat "$TMP/ka")"
+zram_check_algo zstd >/dev/null 2>&1
+[ "$REPLY_ZRAM_ALGO" = zstd ] && ok "zram_check_algo: zstd есть в ядре — берём" || bad "zstd: $REPLY_ZRAM_ALGO"
+printf '[lzo-rle] lz4\n' > "$USFC_SYSFS/block/zram0/comp_algorithm"
+zram_check_algo zstd >/dev/null 2>&1
+[ "$REPLY_ZRAM_ALGO" = lz4 ] && ok "zram_check_algo: ядро не умеет zstd — lz4 с предупреждением" || bad "без zstd: $REPLY_ZRAM_ALGO"
+zram_check_algo deflate >/dev/null 2>&1
+[ "$REPLY_ZRAM_ALGO" = lz4 ] && ok "zram_check_algo: неизвестный usfc алгоритм — lz4" || bad "deflate: $REPLY_ZRAM_ALGO"
+
+# Регрессия: ручная перенастройка сбрасывала выбранный zstd в lz4
+ZRAMSWAP_CONF="$TMP/zramswap.read"
+zram_uses_generator() { return 1; }
+printf '# ALGO=lz4\nALGO=zstd\nPERCENT="60"\n' > "$ZRAMSWAP_CONF"
+# shellcheck disable=SC2034
+ZRAM_ALGO_BULK=''
+# shellcheck disable=SC2034
+ZRAM_BULK_PERCENT=''
+zram_default_algo; zram_default_pct
+[ "$REPLY_ZRAM_ALGO|$REPLY_ZRAM_PCT_DEF" = "zstd|60" ] \
+    && ok "zram_default_algo/pct: берутся из конфига (zstd, 60%), а не lz4/75" || bad "из конфига: $REPLY_ZRAM_ALGO|$REPLY_ZRAM_PCT_DEF"
+# shellcheck disable=SC2034  # читается zram_default_algo
+ZRAM_ALGO_BULK=lzo-rle
+zram_default_algo
+[ "$REPLY_ZRAM_ALGO" = lzo-rle ] && ok "zram_default_algo: флаг сильнее конфига" || bad "флаг: $REPLY_ZRAM_ALGO"
+# shellcheck disable=SC2034
+ZRAM_ALGO_BULK=''
+printf 'PERCENT=5000\n' > "$ZRAMSWAP_CONF"
+zram_default_pct
+[ "$REPLY_ZRAM_PCT_DEF" = 75 ] && ok "zram_default_pct: 5000% в конфиге — не дефолт, берём 75" || bad "5000%: $REPLY_ZRAM_PCT_DEF"
+ZRAM_GENERATOR_CONF="$TMP/zgen.conf"
+zram_uses_generator() { return 0; }
+printf '[zram1]\nzram-size = ram * 10 / 100\ncompression-algorithm = lz4\n\n[zram0]\nzram-size = ram * 50 / 100\ncompression-algorithm = zstd\n' > "$ZRAM_GENERATOR_CONF"
+zram_read_conf
+[ "$REPLY_ZRAM_PCT|$REPLY_ZRAM_CONF_ALGO" = "50|zstd" ] \
+    && ok "zram_read_conf: генератор, только секция [zram0]" || bad "генератор: $REPLY_ZRAM_PCT|$REPLY_ZRAM_CONF_ALGO"
+zram_uses_generator() { return 1; }
+
+saved_av="$(declare -f ask_value_t)"
+ask_value_t() { echo 5000; }
+v="$(zram_ask_percent 60 2>/dev/null)"
+[ "$v" = 60 ] && ok "zram_ask_percent: 5000 при вводе — берём дефолт" || bad "zram_ask_percent 5000: $v"
+ask_value_t() { echo 0; }
+v="$(zram_ask_percent 60 2>/dev/null)"
+[ "$v" = 60 ] && ok "zram_ask_percent: 0 при вводе — берём дефолт" || bad "zram_ask_percent 0: $v"
+ask_value_t() { echo 120; }
+v="$(zram_ask_percent 60 2>/dev/null)"
+[ "$v" = 120 ] && ok "zram_ask_percent: 120 проходит" || bad "zram_ask_percent 120: $v"
+eval "$saved_av"
+
+ZRAM_SYSCTL_CONF="$TMP/99-zram.conf"
+rm -f "$ZRAM_SYSCTL_CONF"
+zram_sysctl_target
+[ "$REPLY_SW_TARGET/$REPLY_VFS_TARGET" = 80/50 ] && ok "zram_sysctl_target: без файла — рекомендованные 80/50" || bad "без файла: $REPLY_SW_TARGET/$REPLY_VFS_TARGET"
+printf 'vm.swappiness = 10\nvm.vfs_cache_pressure=70\n' > "$ZRAM_SYSCTL_CONF"
+zram_sysctl_target
+[ "$REPLY_SW_TARGET/$REPLY_VFS_TARGET" = 10/70 ] && ok "zram_sysctl_target: своё значение из 99-zram.conf — это цель" || bad "из файла: $REPLY_SW_TARGET/$REPLY_VFS_TARGET"
+# shellcheck disable=SC2034  # читается zram_sysctl_target
+SWAPPINESS_BULK=150
+zram_sysctl_target
+[ "$REPLY_SW_TARGET" = 150 ] && ok "zram_sysctl_target: --swappiness сильнее файла" || bad "флаг: $REPLY_SW_TARGET"
+
+# Ревью 5.4: без PERCENT в конфиге (SIZE= руками) «оставить» брало 75% и
+# перезапускало zram. Текущий процент — по факту, disksize / MemTotal
+ZRAMSWAP_CONF="$TMP/zramswap.size"
+printf 'SIZE=1024\n' > "$ZRAMSWAP_CONF"
+printf '%s\n' $(( 1024 * 1024 * 1024 )) > "$USFC_SYSFS/block/zram0/disksize"
+USFC_PROC_MEMINFO="$TMP/meminfo"
+printf 'MemTotal:        2097152 kB\nMemFree:  1000 kB\n' > "$USFC_PROC_MEMINFO"
+zram_current_pct
+[ "$REPLY_ZRAM_PCT_CUR" = 50 ] && ok "zram_current_pct: без PERCENT — по disksize (1 ГБ из 2 ГБ = 50%)" || bad "по факту: $REPLY_ZRAM_PCT_CUR"
+zram_default_pct
+[ "$REPLY_ZRAM_PCT_DEF" = 50 ] && ok "zram_default_pct: без PERCENT — текущий размер, а не 75" || bad "default без PERCENT: $REPLY_ZRAM_PCT_DEF"
+printf 'PERCENT=60\n' > "$ZRAMSWAP_CONF"
+zram_current_pct
+[ "$REPLY_ZRAM_PCT_CUR" = 60 ] && ok "zram_current_pct: PERCENT из конфига важнее факта" || bad "из конфига: $REPLY_ZRAM_PCT_CUR"
+rm -f "$USFC_SYSFS/block/zram0/disksize"; printf 'SIZE=1024\n' > "$ZRAMSWAP_CONF"
+zram_current_pct
+[ "$REPLY_ZRAM_PCT_CUR" = 75 ] && ok "zram_current_pct: ни конфига, ни устройства — 75" || bad "пусто: $REPLY_ZRAM_PCT_CUR"
+unset USFC_PROC_MEMINFO
+
+# Ревью 5.4: экран и export брали ПЕРВЫЙ swap-файл, а apply_zram меняет
+# ПОСЛЕДНИЙ своп — при двух файлах выгрузка и применение расходились
+saved_sw="$(declare -f swapon 2>/dev/null || true)"
+swapon() { printf '%s file 1G 0B -2\n%s partition 4G 0B -3\n%s file 2G 0B 10\n' "$TMP/swA" /dev/vda3 "$TMP/swB"; }
+zram_find_swapfile
+[ "$REPLY_SWF_PATH|$REPLY_SWF_PART" = "$TMP/swB|/dev/vda3" ] \
+    && ok "zram_find_swapfile: последний swap-файл, как у apply_zram; раздел замечен" || bad "find_swapfile: $REPLY_SWF_PATH|$REPLY_SWF_PART"
+unset -f swapon; [ -n "$saved_sw" ] && eval "$saved_sw"
+# shellcheck disable=SC2034
+SWAPPINESS_BULK=''
+
+for pair in "0 0" "200 200" "080 80"; do
+    set -- $pair
+    answer_normalize swappiness "$1" && [ "$REPLY_ANS" = "$2" ] \
+        && ok "SWAPPINESS=$1 → $2" || bad "SWAPPINESS=$1: rc=$? ans=$REPLY_ANS"
+done
+for v in 201 -1 abc ''; do
+    answer_normalize swappiness "$v" && bad "SWAPPINESS=«$v» принят" || ok "SWAPPINESS=«$v» отвергнут"
+done
+answer_normalize algo LZO-RLE && [ "$REPLY_ANS" = lzo-rle ] && ok "ZRAM_ALGO: lzo-rle принят" || bad "lzo-rle: $REPLY_ANS"
+answer_normalize algo gzip && bad "ZRAM_ALGO: gzip принят" || ok "ZRAM_ALGO: gzip отвергнут"
+
+echo ""
 [ "$fail" -eq 0 ] && echo "мелкие пункты: все проверки пройдены" || echo "мелкие пункты: ЕСТЬ ОШИБКИ"
 exit "$fail"

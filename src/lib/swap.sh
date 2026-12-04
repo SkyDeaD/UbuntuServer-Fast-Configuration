@@ -50,7 +50,7 @@ read_swap_state() {
     # Все дисковые свопы, а не только последний: на VPS бывает /swap.img
     # от образа плюс раздел провайдера, и приоритет надо вести у каждого
     SWAP_PATHS=(); SWAP_PRIOS=()
-    local n t s u p
+    local n t s u p bytes
     while read -r n t s u p; do
         case "$n" in
             /dev/zram*) ZRAM_ACTIVE=true; ZRAM_PRIO="$p" ;;
@@ -59,6 +59,12 @@ read_swap_state() {
                 SWAP_PATHS+=("$n"); SWAP_PRIOS+=("$p")
                 SWAP_SIZE_MB="$(human_to_mb "$s")"
                 SWAP_USED_MB="$(human_to_mb "$u")"
+                # swapon округляет («1.9G»), и сравнить с заданными 2048 МБ
+                # по нему нельзя. У файла точный размер даёт stat
+                if [ "$t" = file ] && [ -f "$n" ]; then
+                    bytes="$(stat -c %s "$n" 2>/dev/null)"
+                    [[ "$bytes" =~ ^[0-9]+$ ]] && SWAP_SIZE_MB=$(( bytes / 1048576 ))
+                fi
                 ;;
         esac
     done < <(swapon --show --noheadings --raw 2>/dev/null)

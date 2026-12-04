@@ -99,28 +99,74 @@ fetch() {  # fetch <хвост пути> <куда>
     mkdir -p "$(dirname "$dest")" && mv "$tmp" "$dest"
 }
 
+# now_ms → NOW_MS: время в миллисекундах. EPOCHREALTIME — с bash 5; на bash 4
+# date +%s%N, а если и он не умеет — целые секунды
+NOW_MS=0
+now_ms() {
+    local s
+    if [ -n "${EPOCHREALTIME:-}" ]; then
+        s="${EPOCHREALTIME/[.,]/}"
+        NOW_MS=$(( 10#${s} / 1000 )); return 0
+    fi
+    s="$(date +%s%N 2>/dev/null)"
+    case "$s" in
+        ''|*[!0-9]*) NOW_MS=$(( SECONDS * 1000 )) ;;
+        *) NOW_MS=$(( 10#${s} / 1000000 )) ;;
+    esac
+}
+
+# Тусклый цвет для списка модулей — только на терминале и без NO_COLOR
+DIM=''; NC=''
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then DIM=$'\033[2m'; NC=$'\033[0m'; fi
+
 # fetch_many <каталог> <хвост пути>... — все файлы одним curl --parallel:
 # по curl на файл — это TLS-рукопожатие на каждый, 47 модулей шли ~25 с.
 # Что не пришло этим заходом (старый curl без --parallel, сбой отдельного
 # файла), докачивается по одному через fetch. FETCH_FAILED — первый
-# файл, который так и не удалось получить
+# файл, который так и не удалось получить.
+# На терминале строка прогресса перезаписывается по мере завершения файлов;
+# без терминала (cloud-init, труба) \r не печатается вовсе. После успеха
+# FETCH_BYTES и FETCH_MS — для fetch_summary
 FETCH_FAILED=""
+FETCH_BYTES=0
+FETCH_MS=0
 fetch_many() {
-    local dir="$1" rel args=()
+    local dir="$1" rel args=() total
     shift
+    total=$#
+    FETCH_BYTES=0; FETCH_MS=0
     for rel in "$@"; do
         mkdir -p "$(dirname "${dir}/${rel}")" || { FETCH_FAILED="$rel"; return 1; }
         args+=("${RAW}/${rel}" -o "${dir}/${rel}.part")
     done
     # Общий код возврата не годится — судим по каждому файлу: curl печатает
-    # код завершения на каждую передачу, принимаем только с кодом 0. Обрыв
-    # ровно на границе команд bash -n не заметил бы
-    local done_ok
-    done_ok="$(curl -fsSL --parallel --parallel-max 8 --remove-on-error \
+    # «код размер путь» на каждую передачу в stderr (%{stderr}: stdout через
+    # трубу буферизуется до конца, а stderr — построчно, по мере готовности),
+    # принимаем только с кодом 0. Обрыв ровно на границе команд bash -n не
+    # заметил бы. Прочие строки stderr (ошибки -S, предупреждения retry)
+    # для прогресса игнорируются
+    local done_ok="" line code size fname shown n=0 bytes=0 unit tty=false t0
+    local re='^([0-9]+) ([0-9]+) (.+\.part)$'
+    [ -t 1 ] && tty=true
+    unit="$(_it "КБ" "KB")"
+    now_ms; t0=$NOW_MS
+    while IFS= read -r line; do
+        [[ $line =~ $re ]] || continue
+        code="${BASH_REMATCH[1]}"; size="${BASH_REMATCH[2]}"; fname="${BASH_REMATCH[3]}"
+        n=$(( n + 1 ))
+        done_ok+="${code} ${fname}"$'\n'
+        [ "$code" = 0 ] && bytes=$(( bytes + size ))
+        if $tty; then
+            shown="${fname#"${dir}"/}"; shown="${shown%.part}"; shown="${shown#lib/}"
+            printf '\r\033[K  %s↓%s [%d/%d] %s  %d %s' "$DIM" "$NC" "$n" "$total" "$shown" \
+                "$(( (size + 512) / 1024 ))" "$unit"
+        fi
+    done < <(curl -fsSL --no-progress-meter --parallel --parallel-max 8 --remove-on-error \
         --retry 3 --retry-delay 2 --max-time 30 \
-        -w '%{exitcode} %{filename_effective}\n' "${args[@]}" 2>/dev/null)"
+        -w '%{stderr}%{exitcode} %{size_download} %{filename_effective}\n' "${args[@]}" 2>&1 >/dev/null)
+    $tty && [ "$n" -gt 0 ] && printf '\r\033[K'
     for rel in "$@"; do
-        case $'\n'"${done_ok}"$'\n' in
+        case $'\n'"${done_ok}" in
             *$'\n'"0 ${dir}/${rel}.part"$'\n'*) ;;
             *) rm -f "${dir}/${rel}.part" ;;
         esac
@@ -135,6 +181,77 @@ fetch_many() {
         rm -f "${dir}/${rel}.part"
         fetch "$rel" "${dir}/${rel}" || { FETCH_FAILED="$rel"; return 1; }
     done
+    now_ms
+    FETCH_BYTES=$bytes
+    FETCH_MS=$(( NOW_MS - t0 ))
+    return 0
+}
+
+# wrap_dim <префикс> <имя>... — имена тусклым цветом, перенос по ширине
+# терминала; продолжение выровнено под первое имя
+wrap_dim() {
+    local prefix="$1" indent name line w
+    shift
+    w="${COLUMNS:-}"
+    case "$w" in ''|*[!0-9]*) w="$(tput cols 2>/dev/null)" ;; esac
+    case "$w" in ''|*[!0-9]*) w=80 ;; esac
+    [ "$w" -lt 40 ] && w=40
+    indent="${prefix//?/ }"
+    line="$prefix"
+    for name in "$@"; do
+        if [ "${#line}" -eq "${#prefix}" ]; then
+            line+="$name"
+        elif [ $(( ${#line} + 1 + ${#name} )) -gt "$w" ]; then
+            printf '%s%s%s\n' "$DIM" "$line" "$NC"
+            line="${indent}${name}"
+        else
+            line+=" ${name}"
+        fi
+    done
+    [ "${#line}" -gt "${#prefix}" ] && printf '%s%s%s\n' "$DIM" "$line" "$NC"
+    return 0
+}
+
+# fetch_summary <хвост пути>... — итог после успешного fetch_many:
+# «✓ 47 модулей · 412 КБ · 1,3 с» и под ним имена в двух группах
+fetch_summary() {
+    local total=$# rel name kb tenth word lbl_core lbl_items pad grn='' nc=''
+    local core=() items=()
+    # Выравнивание считает ${#s}: под пустой локалью (curl | sudo bash на голой VPS)
+    # это байты, и «ядро:»/«пункты:» разъезжаются. Локально, на время функции
+    # (wrap_dim видит её по динамической области), берём C.UTF-8, как setup.sh
+    if locale -a 2>/dev/null | grep -iE '^C\.utf-?8$' >/dev/null; then local LC_ALL=C.UTF-8; fi
+    [ -n "$NC" ] && { grn=$'\033[32m'; nc="$NC"; }
+    kb=$(( (FETCH_BYTES + 512) / 1024 ))
+    tenth=$(( FETCH_MS / 1000 )).$(( FETCH_MS % 1000 / 100 ))
+    if [ "$HELP_LANG" = en ]; then
+        [ "$total" -eq 1 ] && word="module" || word="modules"
+        printf '  %s✓%s %d %s · %d KB · %s s\n' "$grn" "$nc" "$total" "$word" "$kb" "$tenth"
+    else
+        # склонение: 1 модуль, 2–4 модуля, остальное — модулей
+        case "$(( total % 100 ))" in 11|12|13|14) word="модулей" ;; *)
+            case "$(( total % 10 ))" in 1) word="модуль" ;; 2|3|4) word="модуля" ;; *) word="модулей" ;; esac ;;
+        esac
+        printf '  %s✓%s %d %s · %d КБ · %s с\n' "$grn" "$nc" "$total" "$word" "$kb" "${tenth/./,}"
+    fi
+    for rel in "$@"; do
+        name="${rel#lib/}"; name="${name%.sh}"
+        case "$name" in
+            items/*) items+=("${name#items/}") ;;
+            *) core+=("$name") ;;
+        esac
+    done
+    lbl_core="$(_it "ядро:" "core:")"
+    lbl_items="$(_it "пункты:" "items:")"
+    pad=""
+    while [ $(( ${#lbl_core} + ${#pad} )) -lt "${#lbl_items}" ]; do pad+=" "; done
+    lbl_core+="$pad"
+    pad=""
+    while [ $(( ${#lbl_items} + ${#pad} )) -lt "${#lbl_core}" ]; do pad+=" "; done
+    lbl_items+="$pad"
+    [ "${#core[@]}" -gt 0 ] && wrap_dim "    ${lbl_core} " "${core[@]}"
+    [ "${#items[@]}" -gt 0 ] && wrap_dim "    ${lbl_items} " "${items[@]}"
+    return 0
 }
 
 echo ""
@@ -169,15 +286,13 @@ if [ "${#MODULES[@]}" -eq 0 ]; then
     exit 1
 fi
 
-printf '  %s (%d)... ' "$(_it "Скачивание модулей" "Downloading modules")" "${#MODULES[@]}"
 if fetch_many "$STAGE" "${MODULES[@]}"; then
-    printf '✓\n'
+    fetch_summary "${MODULES[@]}"
 else
-    printf '✗\n'
+    printf '  ✗ %s (%d)\n' "$(_it "Скачивание модулей" "Downloading modules")" "${#MODULES[@]}"
     echo "  $(_it "Не удалось скачать ${FETCH_FAILED}. Ничего не установлено." "Could not download ${FETCH_FAILED}. Nothing was installed.")" >&2
     exit 1
 fi
-echo "  $(_it "Все ${#MODULES[@]} на месте и проверены." "All ${#MODULES[@]} modules downloaded and verified.")"
 fetch "config.jsonc" "${STAGE}/config.jsonc" 2>/dev/null || rm -f "${STAGE}/config.jsonc"
 
 # ── Установка на место ───────────────────────────────────────────────────────

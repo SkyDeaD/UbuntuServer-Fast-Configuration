@@ -141,7 +141,7 @@ Behavior worth knowing:
   | `docker` | `--lazydocker`, `--docker-autostart`/`--no-docker-autostart` |
   | `dockerlog` | `--docker-restart`/`--no-docker-restart` |
   | `certbot` | `--certbot-cf`/`--no-certbot-cf`, `CF_TOKEN`, `--certbot-tls`/`--no-certbot-tls` |
-  | `zram` | `--zram-reconfigure`, `--swap`, `--zram`, `--zram-algo`, `--sysctl`/`--no-sysctl` |
+  | `zram` | `--zram-reconfigure`, `--swap`, `--zram`, `--zram-algo`, `--sysctl`/`--no-sysctl`, `--swappiness` |
 
 - **`newuser` without `--ssh-key` is skipped**: creating a new user requires a
   name and a password. When `--ssh-key` (or `SSH_KEYS`) is provided, the keys
@@ -403,11 +403,12 @@ quiet "no".
 
 | Flag | Key | Item | Value | What it sets |
 |---|---|---|---|---|
-| `--swap` | `SWAP_MB` | zram | integer, MB, from 64 | size of the backup swap file |
+| `--swap` | `SWAP_MB` | zram | integer, MB, from 64 | size of the backup swap file. An existing swap file is always recreated at this size, not only when it is more than 10% off the recommendation |
 | `--zram` | `ZRAM_PERCENT` | zram | 1..400 | zram size, % of RAM |
 | `--zram-reconfigure`, `--no-zram-reconfigure` | `ZRAM_RECONF` | zram | yes/no | reconfigure a zram that was set up by hand |
-| `--zram-algo` | `ZRAM_ALGO` | zram | `lz4`, `zstd` | zram compression algorithm (default `lz4`) |
+| `--zram-algo` | `ZRAM_ALGO` | zram | `lz4`, `zstd`, `lzo-rle`, `lz4hc`, `lzo` | zram compression algorithm. The default is the one already in the config, otherwise `lz4`. If the kernel does not support it, `lz4` is used with a warning |
 | `--sysctl`, `--no-sysctl` | `SYSCTL` | zram | yes/no | `vm.swappiness=80`, `vm.vfs_cache_pressure=50` |
+| `--swappiness` | `SWAPPINESS` | zram | 0..200 | your own `vm.swappiness` instead of 80. The given number is applied without the `--sysctl` question |
 | `--nginx-autostart`, `--no-nginx-autostart` | `NGINX_AUTOSTART` | nginx | yes/no | start nginx and enable autostart |
 | `--docker-autostart`, `--no-docker-autostart` | `DOCKER_AUTOSTART` | docker | yes/no | start Docker and enable autostart |
 | `--lazydocker`, `--no-lazydocker` | `LAZYDOCKER` | docker | yes/no | install lazydocker |

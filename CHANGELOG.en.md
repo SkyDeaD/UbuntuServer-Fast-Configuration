@@ -9,6 +9,59 @@ and the project follows [semantic versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [5.4.0] — 2026-12-04
+
+A Memory screen for the zram item: zram size, compression algorithm, swap file
+size, swappiness, and earlyoom can be changed at any time, not only on first
+setup. The installer and the updater show which files they download. Picking
+a configured item again no longer turns it off with an accidental "no".
+Compatible with all 5.x scripts and answers files.
+
+### Added
+
+- **Memory screen.** Picking the configured zram item again opens a summary
+  (zram size and share of RAM, algorithm, compression ratio, swap file,
+  swappiness, earlyoom) and actions: zram size, a compression algorithm from
+  those the kernel supports, with notes, swap file size without the 10%
+  threshold, swappiness with an explanation and presets 10/60/80/150 or your
+  own value, turning earlyoom on and off, and turning zram off.
+- **`--swappiness N` flag (`SWAPPINESS` key, 0..200)** — your own
+  `vm.swappiness` instead of 80. The chosen value is treated as the target: the
+  audit and the next run do not call it a deviation.
+- **`--zram-algo` accepts `lzo-rle`, `lz4hc`, and `lzo`** in addition to `lz4`
+  and `zstd`. If the kernel does not support the algorithm, `lz4` is used with a
+  warning.
+- **You can see which files are downloaded.** The installer and the self-update
+  show a live line `↓ [23/47] items/zram.sh 18 KB`, a summary "✓ 47 modules ·
+  412 KB · 1.3 s", and the module list; without a terminal, only the summary and
+  the list. The update also says which modules changed.
+- **A Swap line in the menu header** — used / total.
+- **The zram item status shows numbers:** `✓ zram 1.4G zstd · swap 2G`.
+
+### Changed
+
+- **Picking a configured item again** (`docker`, `journald`, `unattended`,
+  `notify`, `ufw`) offers three choices: `1` sets it up again, `2` turns it off,
+  `Enter` goes back. Previously, answering "no" to "Set it up again?" turned the
+  item off with no way back.
+- **An explicit `--swap N` is always applied,** not only when it differs from
+  the recommendation by more than 10%. The swap file size is compared exactly,
+  via `stat`, not via the rounded `swapon` output.
+- **`usfc export`** exports the size of the swap file usfc manages (the last
+  one in `swapon`), not only `/swapfile`, and your own `SWAPPINESS` value.
+
+### Fixed
+
+- **Reconfiguring zram no longer resets the algorithm to `lz4`:** the default is
+  the algorithm already in the config. The percentage is read from
+  `zram-generator` as well, not only from `/etc/default/zramswap`.
+- **Turning zram off checks memory.** If the zram contents would not fit back
+  into RAM, usfc refuses instead of risking OOM.
+- **A zram percentage typed in by hand is validated:** values outside 1..400 are
+  replaced with the default.
+- **An explicit `--zram N` on an already configured zram** reconfigures it
+  instead of silently skipping.
+
 ## [5.3.0] — 2026-11-25
 
 New `usfc status`, `usfc update`, `backups prune`, `restore latest --diff`, and
@@ -807,6 +860,7 @@ into a configured server in one pass.
 - UFW that detects ports already in use (Docker/nginx do not get cut off)
 - Self-update on every run (`sudo usfc`)
 
+[5.4.0]: https://github.com/SkyDeaD/UbuntuServer-Fast-Configuration/compare/v5.3.0...v5.4.0
 [5.3.0]: https://github.com/SkyDeaD/UbuntuServer-Fast-Configuration/compare/v5.2.1...v5.3.0
 [5.2.1]: https://github.com/SkyDeaD/UbuntuServer-Fast-Configuration/compare/v5.2.0...v5.2.1
 [5.2.0]: https://github.com/SkyDeaD/UbuntuServer-Fast-Configuration/compare/v5.1.0...v5.2.0

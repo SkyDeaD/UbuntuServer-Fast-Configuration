@@ -132,6 +132,14 @@ usfc_item_reconf() {
     RECONF_SUPPORTED+=("$1")
 }
 
+# Пункт со своим экраном управления (zram → «Память»): повторный выбор в меню
+# открывает manage_<id>, если manage_ready_<id> говорит, что есть чем управлять.
+# Выключение — одно из действий на этом экране, а не ответ «нет» на вопрос
+MANAGE_SUPPORTED=()
+usfc_item_manage() {
+    MANAGE_SUPPORTED+=("$1")
+}
+
 # Буквы разделов. Раньше раскрытие B/S/P было зашито числами прямо в main()
 # ("B) valid+=(1 2 3 4)"), и любой новый пункт молча ломал его. Теперь это
 # единственный источник истины, а номера выводятся из ITEM_SECTIONS.
@@ -150,6 +158,8 @@ item_skip_t() { t "$1" "$2"; ITEM_SKIP_REASON="$REPLY_T"; }
 # отражает: перенос SSH-порта под root, где сам hardening неприменим и
 # статус честно остаётся «нужен обычный пользователь»
 ITEM_DONE=false
+# ITEM_BACK=true — человек вернулся назад, ничего не выбрав: итог «без изменений»
+ITEM_BACK=false
 
 item_number() {
     local id="${1:-}" i
@@ -180,6 +190,12 @@ expand_section_letter() {
 item_supports_disable() {
     local id="${1:-}" d
     for d in "${DISABLE_SUPPORTED[@]}"; do [ "$d" = "$id" ] && return 0; done
+    return 1
+}
+
+item_supports_manage() {
+    local id="${1:-}" d
+    for d in "${MANAGE_SUPPORTED[@]+"${MANAGE_SUPPORTED[@]}"}"; do [ "$d" = "$id" ] && return 0; done
     return 1
 }
 
