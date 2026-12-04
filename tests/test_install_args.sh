@@ -62,7 +62,7 @@ cat > "$TMP/bin/curl" <<'SHIM'
 # USFC_TEST_NOPARALLEL=1 — curl без --parallel (отказ, как у старого curl);
 # USFC_TEST_SKIP=<хвост> — в пачке этот файл не приходит;
 # USFC_TEST_TRUNC=<хвост> — в пачке приходит половина файла с кодом 18.
-# -w печатает «код путь» на каждую передачу, как настоящий curl
+# -w печатает «код размер путь» в stderr на каждую передачу, как настоящий curl
 urls=(); outs=(); par=0; wo=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -80,13 +80,13 @@ for i in "${!urls[@]}"; do
     url="${urls[$i]}"; out="${outs[$i]}"
     echo "$url" >> "$USFC_TEST_URLS"
     rel="${url##*/src/}"
-    if [ "$par" = 1 ] && [ "$rel" = "${USFC_TEST_SKIP:-}" ]; then rc=22; [ "$wo" = 1 ] && echo "22 $out"; continue; fi
-    [ -f "${USFC_TEST_FIXTURE}/${rel}" ] || { rc=22; [ "$wo" = 1 ] && echo "22 $out"; continue; }
+    if [ "$par" = 1 ] && [ "$rel" = "${USFC_TEST_SKIP:-}" ]; then rc=22; [ "$wo" = 1 ] && echo "22 0 $out" >&2; continue; fi
+    [ -f "${USFC_TEST_FIXTURE}/${rel}" ] || { rc=22; [ "$wo" = 1 ] && echo "22 0 $out" >&2; continue; }
     if [ "$par" = 1 ] && [ "$rel" = "${USFC_TEST_TRUNC:-}" ]; then
-        head -c 10 "${USFC_TEST_FIXTURE}/${rel}" > "$out"; rc=18; [ "$wo" = 1 ] && echo "18 $out"; continue
+        head -c 10 "${USFC_TEST_FIXTURE}/${rel}" > "$out"; rc=18; [ "$wo" = 1 ] && echo "18 0 $out" >&2; continue
     fi
     cat "${USFC_TEST_FIXTURE}/${rel}" > "$out"
-    [ "$wo" = 1 ] && echo "0 $out"
+    [ "$wo" = 1 ] && echo "0 $(wc -c < "$out" | tr -d " ") $out" >&2
 done
 exit "$rc"
 SHIM
@@ -219,7 +219,7 @@ calls="$(cat "$TMP/urls.calls")"
 has "модули пачкой с --parallel" "$calls" "CALL 2 parallel=1"
 [ "$(grep -c 'parallel=1' "$TMP/urls.calls")" -eq 1 ] && ok "пачка — один вызов curl" || bad "вызовов с --parallel: $(grep -c 'parallel=1' "$TMP/urls.calls")"
 hasnt "строки на каждый модуль нет" "$OUT" "[ 1/"
-has   "итог одной строкой" "$OUT" "Скачивание модулей (2)... ✓"
+has   "итог одной строкой" "$OUT" "✓ 2 модуля"
 OUT="$(USFC_TEST_NOPARALLEL=1 bash -c 'rm -rf "$1/opt"; USFC_INSTALL_DIR="$1/opt" bash "$2" apply web' _ "$TMP" "$INSTALLER" 2>&1)"; RC=$?
 { [ "$RC" -eq 0 ] && [ -f "$TMP/opt/lib/fake.sh" ] && [ -f "$TMP/opt/lib/profiles.sh" ]; } \
     && ok "curl без --parallel: докачано по одному" || bad "без --parallel: rc=$RC $OUT"
